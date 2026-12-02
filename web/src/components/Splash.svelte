@@ -306,7 +306,8 @@
                       style="background: {safeColor(app.color, 'var(--accent-primary)')};"
                     ></div>
                     <div class="relative app-icon-wrapper">
-                      <AppIcon icon={app.icon} name={app.name} color={app.color} size="xl" />
+                      <AppIcon icon={app.icon} name={app.name} color={app.color} size="xl"
+                        showBackground={config.navigation?.show_icon_background ?? false} forceBackground={app.force_icon_background} />
                     </div>
                   </div>
 
