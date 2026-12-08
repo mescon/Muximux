@@ -526,7 +526,7 @@
       if (returnTo) {
         sessionStorage.removeItem('muximux_return_to');
         settingsInitialTab = returnTo as typeof settingsInitialTab;
-        openSettings();
+        openSettings(false);
       }
 
       showDefaultApp();
@@ -608,7 +608,7 @@
       if (returnTo) {
         sessionStorage.removeItem('muximux_return_to');
         settingsInitialTab = returnTo as typeof settingsInitialTab;
-        openSettings();
+        openSettings(false);
       }
 
       showDefaultApp();
@@ -919,10 +919,13 @@
     clearHash();
   }
 
-  async function openSettings() {
+  // preserveOverview: opened by the user, so the overview keeps its own
+  // history entry and Back returns to it. The reopen after a reload passes
+  // false and reuses the current entry.
+  async function openSettings(preserveOverview = true) {
     await loadSettings();
     showSettings = true;
-    navigateHash('#settings');
+    navigateHash('#settings', preserveOverview);
   }
 
   async function openLogs() {
@@ -930,7 +933,7 @@
     showLogs = true;
     showSplash = false;
     resetSplit();
-    navigateHash('#logs');
+    navigateHash('#logs', true);
   }
 
   /** Try to select the app whose slug matches the URL hash (e.g. /#plex, /#my-cool-app, /#plex+sonarr).

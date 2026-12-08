@@ -49,7 +49,7 @@ vi.mock('./lib/websocketStore', async () => {
 const docker = vi.hoisted(() => ({ refreshDockerState: vi.fn(() => Promise.resolve()) }));
 vi.mock('./lib/dockerStateStore', async (orig) => ({ ...(await orig<object>()), ...docker }));
 
-vi.mock('./lib/logStore', () => ({ initLogStore: vi.fn() }));
+vi.mock('./lib/logStore', async (orig) => ({ ...(await orig<object>()), initLogStore: vi.fn() }));
 
 const theme = vi.hoisted(() => ({ loadCustomThemesFromServer: vi.fn(), syncFromConfig: vi.fn() }));
 vi.mock('./lib/themeStore', async (orig) => ({ ...(await orig<object>()), ...theme }));
@@ -198,6 +198,28 @@ describe('App navigation history', () => {
     await mountAndLogin(makeConfig());
     await screen.findByTestId('frame-a');
     expect(location.hash).toBe('#a');
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['open-settings', '#settings'],
+    ['open-logs', '#logs'],
+  ])('returns to the overview on Back after %s from the overview', async (button, hash) => {
+    await loggedIn();
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId(button));
+    await waitFor(() => expect(location.hash).toBe(hash), { timeout: 5000 });
+    expect(push).toHaveBeenCalledTimes(1);
+    history.back();
+    await waitFor(() => expect(location.hash).toBe(''));
+    await screen.findByTestId('splash');
+  });
+
+  it('reuses the current entry when Settings reopens after a reload', async () => {
+    sessionStorage.setItem('muximux_return_to', 'security');
+    const push = vi.spyOn(history, 'pushState');
+    await mountAndLogin(makeConfig());
+    await waitFor(() => expect(location.hash).toBe('#settings'), { timeout: 5000 });
     expect(push).not.toHaveBeenCalled();
   });
 });
