@@ -29,9 +29,10 @@ All notable changes to Muximux are documented in this file.
   read.
 
 ### Changed
-- Dependencies updated, including Svelte 5.59.2, Vite 8.4.0 and Vitest
-  5.1.2. The cross-spawn and minimatch updates clear two advisories in
-  build tooling; neither package is part of the shipped binary.
+- Dependencies updated, including Svelte 5.60.2, Vite 8.4.2, marked
+  18.4.1, DOMPurify 3.5.1, go-oidc 3.22.0 and golang.org/x/crypto 0.60.0.
+  The cross-spawn and minimatch updates clear two advisories in build
+  tooling; neither package is part of the shipped binary.
 
 ## [3.7.4] - 2026-11-24
 
