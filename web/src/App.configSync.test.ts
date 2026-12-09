@@ -247,6 +247,24 @@ describe('App navigation history', () => {
     await screen.findByTestId('splash');
   });
 
+  it('returns to the open app when Logs is toggled off, without a new entry', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('select-a'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#logs'), { timeout: 5000 });
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    expect(push).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('splash')).toBeNull();
+    await screen.findByTestId('frame-a');
+    // Back leaves the app for the overview, not for Logs.
+    history.back();
+    await waitFor(() => expect(location.hash).toBe(''));
+    await screen.findByTestId('splash');
+  });
+
   it('adds an entry when Settings closes on an entry it did not push', async () => {
     await loggedIn();
     setHash('#settings');

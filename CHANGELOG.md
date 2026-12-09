@@ -2,6 +2,37 @@
 
 All notable changes to Muximux are documented in this file.
 
+## [3.7.5] - 2026-12-09
+
+### Fixed
+- **Back from the first app returns to the overview** -- the first app
+  opened from the overview replaced the overview's history entry, so Back
+  skipped the overview and could leave Muximux. The startup app and app
+  bookmarks still add no extra entry (#576, thanks @Wheemer).
+- **No sign-in page behind the dashboard after OIDC** -- starting SSO
+  replaces the Muximux login page in the browser history, so Back from the
+  overview no longer returns to it (#576, thanks @Wheemer).
+- **Back from Settings or Logs returns to the overview** -- opening either
+  from the overview had the same problem as the first app.
+- **Back no longer reopens Settings or Logs** -- closing either added a
+  history entry. It now steps back to the entry below it.
+- **The Logs button returns to the open app** -- opening Logs from an app
+  dropped the app, so closing Logs showed the overview. Logs now keeps the
+  app (or the split view) underneath and returns to it.
+- **Overview icons respect Show Icon Background** -- the overview always
+  drew the icon background. It now follows the navigation setting and the
+  per-app `force_icon_background` override, like the navigation bar
+  (#577, thanks @Wheemer).
+- **Divergence warning with an unreachable Docker daemon** -- the discovery
+  status dropped the divergence counter on a probe that could not reach
+  the daemon, so the warning in Settings went away until the next cached
+  read.
+
+### Changed
+- Dependencies updated, including Svelte 5.59.2, Vite 8.4.0 and Vitest
+  5.1.2. The cross-spawn and minimatch updates clear two advisories in
+  build tooling; neither package is part of the shipped binary.
+
 ## [3.7.4] - 2026-11-24
 
 ### Security
