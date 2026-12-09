@@ -102,6 +102,20 @@ describe('Splash', () => {
     expect(screen.getByText('Radarr')).toBeInTheDocument();
   });
 
+  it.each([
+    [false, false, false],
+    [true, false, true],
+    [false, true, true],
+  ])('handles icon background setting %s and app override %s', (showBackground, forceBackground, expected) => {
+    const config = makeConfig();
+    config.navigation.show_icon_background = showBackground;
+    const app = makeApp({ force_icon_background: forceBackground });
+    render(Splash, { props: { apps: [app], config } });
+    const wrapper = screen.getByRole('img', { name: app.name }).parentElement;
+    expect(wrapper?.getAttribute('style')?.includes('color-mix(')).toBe(expected);
+    if (!expected) expect(wrapper?.getAttribute('style')).toContain('background-color: transparent');
+  });
+
   it('groups apps by their group name', () => {
     const config = makeConfig({
       groups: [
