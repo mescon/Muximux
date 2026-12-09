@@ -21,6 +21,7 @@ export interface AuthState {
   error: string | null;
   setupRequired: boolean;
   logoutUrl: string | null;
+  authMethod?: string;
   // The server wants the provider session rechecked (auth.oidc.
   // revalidate_after); see sessionGuard.ts.
   revalidate?: boolean;
@@ -133,6 +134,7 @@ export async function checkAuthStatus(): Promise<void> {
       error: null,
       setupRequired: data.setup_required || false,
       logoutUrl: data.logout_url || null,
+      ...(data.auth_method ? { authMethod: data.auth_method } : {}),
       ...(data.revalidate ? { revalidate: true } : {}),
       ...(data.auth_method_env && data.auth_method
         ? { authMethodEnv: { method: data.auth_method, variable: data.auth_method_env } }

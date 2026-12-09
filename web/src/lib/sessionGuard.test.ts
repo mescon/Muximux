@@ -96,6 +96,35 @@ describe('sessionGuard', () => {
     });
 
     it.each([
+      { ok: false, type: 'opaqueredirect', status: 0 },
+      { ok: false, type: 'basic', status: 401 },
+      { ok: true, type: 'basic', status: 200, json: async () => ({ authenticated: false }) },
+    ])('re-enters Forward Auth through the current document: %j', async (response) => {
+      authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
+      const reload = vi.fn();
+      vi.stubGlobal('location', { hash: '#series', reload });
+      const fetchMock = vi.fn().mockResolvedValue(response);
+      vi.stubGlobal('fetch', fetchMock);
+      const handler = vi.fn();
+      onSessionEnded(handler);
+      expect(await ensureSession({ force: true })).toBe('ended');
+      expect(await ensureSession({ force: true })).toBe('ended');
+      expect(fetchMock).toHaveBeenCalledWith('/api/auth/status', { cache: 'no-store', redirect: 'manual' });
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(handler).not.toHaveBeenCalled();
+      expect(restoreResumeHash()).toBe(false);
+    });
+
+    it('does not reload Forward Auth on a proxy outage', async () => {
+      authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
+      const reload = vi.fn();
+      vi.stubGlobal('location', { hash: '', reload });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 502, type: 'basic' }));
+      expect(await ensureSession({ force: true })).toBe('unknown');
+      expect(reload).not.toHaveBeenCalled();
+    });
+
+    it.each([
       ['a network error', () => vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))],
       ['a 502', () => mockStatus(null, false)],
       ['a body without authenticated', () => mockStatus({})],
