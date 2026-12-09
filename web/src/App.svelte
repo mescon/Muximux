@@ -34,7 +34,7 @@
   import { installNavigationBridge } from './lib/navigationBridge';
   import { applyFrameLink, reportFramedLoad, restoreFrame } from './lib/framedLoad';
   import { applyHashPaths, parseHashRoute } from './lib/hashRoute';
-  import { NAV_STATE } from './lib/navHistory';
+  import { NAV_STATE, SETTINGS_STATE, isOverlayEntry } from './lib/navHistory';
   import { applyLinkHash, applyNavigate, consumeDeepLink, deepLinkKey, installFramePaneTracker, isFrameVisible, layoutHash, type DeepLinks } from './lib/linkNavigation';
   import { applyConfigLocale } from './lib/localeStore';
   import * as m from '$lib/paraglide/messages.js';
@@ -437,7 +437,16 @@
     // hash) goes through its unsaved-changes prompt first. If Settings stays
     // open (prompt or a save in flight), nothing else changes and its hash
     // is put back (replaceState fires no hashchange, so this does not loop).
+    window.addEventListener('popstate', () => {
+      if (!settingsSteppingBack) return;
+      settingsSteppingBack = false;
+      // popstate and hashchange of one traversal fire in the same task.
+      skipNextHashChange = true;
+      setTimeout(() => { skipNextHashChange = false; }, 0);
+      syncEntryToView();
+    });
     window.addEventListener('hashchange', () => {
+      if (skipNextHashChange) { skipNextHashChange = false; return; }
       if (!settingsAllowHashChange(location.hash, showSettings, closeSettings)) {
         history.replaceState(NAV_STATE, '', '#settings');
         currentNavHash = '#settings';
@@ -834,6 +843,12 @@
   // (pushState -- creates a back-button entry) from "update the same view"
   // (replaceState -- no new entry).
   let currentNavHash = '';
+  // Set while a Settings close is followed by its own navigation.
+  let settingsCloseKeepsEntry = false;
+  // Set from the history.back() that closes Settings until its popstate.
+  let settingsSteppingBack = false;
+  // The hashchange of that same traversal needs no handling.
+  let skipNextHashChange = false;
 
   // Whether an app frame is the one shown, with nothing covering it.
   function frameVisible(frame: HTMLIFrameElement): boolean {
@@ -860,9 +875,9 @@
     });
   }
 
-  function navigateHash(newHash: string, preserveOverview = false) {
+  function navigateHash(newHash: string, preserveOverview = false, pushedState: object = NAV_STATE) {
     if (newHash !== currentNavHash && (currentNavHash !== '' || preserveOverview)) {
-      history.pushState(NAV_STATE, '', newHash);
+      history.pushState(pushedState, '', newHash);
     } else {
       history.replaceState(NAV_STATE, '', newHash);
     }
@@ -908,11 +923,34 @@
     }
     settingsInitialTab = 'general';
     settingsEditAppName = null;
-    if (location.hash === '#settings') { if (splitState.panels[0]) updateHash(); else clearHash(); }
+    if (location.hash !== '#settings') return;
+    if (settingsCloseKeepsEntry || !isOverlayEntry(history.state)) {
+      if (splitState.panels[0]) updateHash(); else clearHash();
+      return;
+    }
+    // Settings sits on an entry Muximux pushed over the view below: step
+    // back to that entry, so Back does not reopen Settings. The popstate
+    // handler then lines the entry's URL up with the view.
+    settingsSteppingBack = true;
+    history.back();
+  }
+
+  // The URL of the view under Settings: the overview has none, Logs has
+  // its own, and an app view has its layout hash.
+  function syncEntryToView() {
+    const viewHash = showLogs ? '#logs' : (showSplash ? '' : layoutHash());
+    if (location.hash !== viewHash) {
+      history.replaceState(NAV_STATE, '', viewHash || location.pathname + location.search);
+    }
+    currentNavHash = viewHash;
   }
 
   function navigateHome() {
-    if (!closeSettings()) return;
+    // Going home adds its own entry; Settings must not step back first.
+    settingsCloseKeepsEntry = true;
+    const closed = closeSettings();
+    settingsCloseKeepsEntry = false;
+    if (!closed) return;
     showSplash = true;
     showLogs = false;
     resetSplit();
@@ -925,7 +963,7 @@
   async function openSettings(preserveOverview = true) {
     await loadSettings();
     showSettings = true;
-    navigateHash('#settings', preserveOverview);
+    navigateHash('#settings', preserveOverview, SETTINGS_STATE);
   }
 
   async function openLogs() {

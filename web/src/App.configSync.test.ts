@@ -215,6 +215,48 @@ describe('App navigation history', () => {
     await screen.findByTestId('splash');
   });
 
+  it('steps back when Settings closes, so Back does not reopen it', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('select-a'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    await fireEvent.click(screen.getByTestId('open-settings'));
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    expect(push).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('settings')).toBeNull();
+    await screen.findByTestId('frame-a');
+    // Back now leaves the app for the overview, not for Settings.
+    history.back();
+    await waitFor(() => expect(location.hash).toBe(''));
+    await screen.findByTestId('splash');
+    expect(screen.queryByTestId('settings')).toBeNull();
+  });
+
+  it('steps back to the overview when Settings opened from it closes', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('open-settings'));
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe(''));
+    expect(push).not.toHaveBeenCalled();
+    await screen.findByTestId('splash');
+  });
+
+  it('adds an entry when Settings closes on an entry it did not push', async () => {
+    await loggedIn();
+    setHash('#settings');
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe(''));
+    expect(push).toHaveBeenCalledTimes(1);
+  });
+
   it('reuses the current entry when Settings reopens after a reload', async () => {
     sessionStorage.setItem('muximux_return_to', 'security');
     const push = vi.spyOn(history, 'pushState');

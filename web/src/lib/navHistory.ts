@@ -5,3 +5,12 @@ export const NAV_STATE = { muximux: true } as const;
 export function isMuximuxEntry(state: unknown): boolean {
   return typeof state === 'object' && state !== null && (state as { muximux?: unknown }).muximux === true;
 }
+
+// Tag for the #settings entry Muximux pushed on top of one of its own
+// entries. Closing Settings from such an entry steps back to the entry
+// below instead of adding a new one, so Back does not reopen Settings.
+export const SETTINGS_STATE = { muximux: true, overlay: true } as const;
+
+export function isOverlayEntry(state: unknown): boolean {
+  return isMuximuxEntry(state) && (state as { overlay?: unknown }).overlay === true;
+}
