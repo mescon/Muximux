@@ -15,7 +15,7 @@
  * same-origin with the dashboard and could post that message itself.
  */
 import { get } from 'svelte/store';
-import { isAuthenticated } from './authStore';
+import { authState, isAuthenticated } from './authStore';
 import { debug } from './debug';
 
 /** A successful check is trusted for this long; app switching within it
@@ -140,6 +140,11 @@ function sessionEnded(): void {
   lastOk = 0;
   debug('auth', 'session ended');
   saveResumeHash();
+  if (get(authState).authMethod === 'forward_auth') {
+    // Let the perimeter handle sign-in as a document navigation, not an API fetch.
+    globalThis.location.reload();
+    return;
+  }
   endedHandler?.();
 }
 
@@ -154,7 +159,15 @@ interface CheckOptions {
 async function check(allowRecheck: boolean): Promise<SessionResult> {
   let data: { authenticated?: boolean; revalidate?: boolean } | null;
   try {
-    const res = await fetch(`${base()}/api/auth/status`, { cache: 'no-store' });
+    const forwardAuth = get(authState).authMethod === 'forward_auth';
+    const res = await fetch(`${base()}/api/auth/status`, {
+      cache: 'no-store',
+      ...(forwardAuth ? { redirect: 'manual' } : {}),
+    });
+    if (forwardAuth && get(isAuthenticated) && (res.type === 'opaqueredirect' || res.status === 401)) {
+      sessionEnded();
+      return 'ended';
+    }
     if (!res.ok) return 'unknown';
     data = await res.json();
   } catch {
