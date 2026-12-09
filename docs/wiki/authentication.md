@@ -194,7 +194,7 @@ The proxy session can end while Muximux is open. Muximux checks its session befo
 
 Muximux does not reload when the proxy is not available (a 502 or a network error). The dashboard stays open.
 
-Muximux reloads for this reason one time each minute at most. If your proxy answers the check with a redirect while the session is still valid, the dashboard reloads one time and then stays open.
+Muximux reloads for this reason one time each minute at most. If your proxy answers the check with a redirect while the session is still valid, the dashboard reloads one time and then stays open. This limit uses the session storage of the browser. If session storage is blocked, Muximux reloads at each check.
 
 ### Typical Setup with Authelia
 
