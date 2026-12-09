@@ -27,6 +27,7 @@ export const RESUME_AFTER_MS = 60_000;
 
 const RESUME_HASH_KEY = 'muximux_resume_hash';
 const RECHECK_AT_KEY = 'muximux_recheck_at';
+const PROXY_RELOAD_AT_KEY = 'muximux_proxy_reload_at';
 /** A saved hash older than this is not restored (it is from an abandoned
  * sign-in). Matches the server's pending sign-in lifetime. */
 const RESUME_TTL_MS = 10 * 60_000;
@@ -134,6 +135,26 @@ export function startProviderRecheck(): boolean {
   return true;
 }
 
+/** Whether a Forward Auth status probe that the proxy answered itself
+ * (a redirect or a 401) may reload the document. A proxy can answer the
+ * probe that way while the session is still good; the reload then
+ * returns to the dashboard and the next probe looks the same. So only
+ * one such reload is allowed per minute. Without storage there is no
+ * way to count, and the reload goes ahead: an expired session must
+ * still reach the sign-in page. */
+function proxyReloadAllowed(): boolean {
+  const s = storage();
+  if (!s) return true;
+  try {
+    const last = Number(s.getItem(PROXY_RELOAD_AT_KEY) || 0);
+    if (Date.now() - last < FRESH_MS) return false;
+    s.setItem(PROXY_RELOAD_AT_KEY, String(Date.now()));
+  } catch {
+    // storage blocked or full: same as no storage
+  }
+  return true;
+}
+
 function sessionEnded(): void {
   if (ended) return;
   ended = true;
@@ -165,6 +186,9 @@ async function check(allowRecheck: boolean): Promise<SessionResult> {
       ...(forwardAuth ? { redirect: 'manual' } : {}),
     });
     if (forwardAuth && get(isAuthenticated) && (res.type === 'opaqueredirect' || res.status === 401)) {
+      // A reload a moment ago did not change the answer: this is not an
+      // expired session, so leave the dashboard alone.
+      if (!ended && !proxyReloadAllowed()) return 'unknown';
       sessionEnded();
       return 'ended';
     }

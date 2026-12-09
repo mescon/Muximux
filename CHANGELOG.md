@@ -2,6 +2,16 @@
 
 All notable changes to Muximux are documented in this file.
 
+## [3.7.6] - 2026-12-09
+
+### Fixed
+- **Expired Forward Auth session left a dead dashboard** -- when the proxy
+  session ended while Muximux was open, the proxy answered the session
+  check with a redirect or a 401 and Muximux ignored it. Muximux now
+  reloads the page so that the proxy can show its sign-in page, and opens
+  the same app again after sign-in. A proxy outage (502, network error)
+  still leaves the dashboard open (#585, thanks @Wheemer).
+
 ## [3.7.5] - 2026-12-09
 
 ### Fixed
