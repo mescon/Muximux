@@ -265,6 +265,24 @@ describe('App navigation history', () => {
     await screen.findByTestId('splash');
   });
 
+  it('keeps the Settings entry when Logs closes underneath an open Settings', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('open-settings'));
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#logs'), { timeout: 5000 });
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    expect(screen.getByTestId('settings')).toBeTruthy();
+    // Settings still steps back to the overview when it closes.
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe(''));
+    expect(push).not.toHaveBeenCalled();
+    await screen.findByTestId('splash');
+  });
+
   it('adds an entry when Settings closes on an entry it did not push', async () => {
     await loggedIn();
     setHash('#settings');

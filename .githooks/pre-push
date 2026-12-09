@@ -151,7 +151,9 @@ if [ "$GO_TEST_EXIT" -eq 0 ]; then
 else
     # Name the failing tests and show their messages: the tail of the log
     # alone is usually log lines from other tests.
-    grep -E -A6 '^[[:space:]]*--- FAIL|^panic:|test timed out' "$GO_TEST_LOG" | grep -vE 'level=|"level":' | head -80 || true
+    # A package that does not compile has no FAIL marker, only "# pkg"
+    # followed by file:line:col diagnostics.
+    grep -E -A6 '^[[:space:]]*--- FAIL|^panic:|test timed out|^# |\.go:[0-9]+:[0-9]+: ' "$GO_TEST_LOG" | grep -vE 'level=|"level":' | head -80 || true
     fail "Go tests failed"
     errors=$((errors + 1))
 fi

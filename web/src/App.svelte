@@ -850,6 +850,8 @@
   let settingsCloseKeepsEntry = false;
   // Set from the history.back() that closes Settings or Logs until its popstate.
   let overlaySteppingBack = false;
+  // Whether the overview was showing when Logs opened over it.
+  let splashUnderLogs = false;
   // The hashchange of that same traversal needs no handling.
   let skipNextHashChange = false;
 
@@ -942,21 +944,35 @@
   // view (the open app, else the overview), the same way as Settings.
   function closeLogs() {
     showLogs = false;
-    showSplash = !splitState.panels[0];
+    // Back to what Logs covered: the overview, or the app view when a pane
+    // (either one) still holds an app.
+    showSplash = splashUnderLogs || !(splitState.panels[0] || splitState.panels[1]);
     if (location.hash === '#logs' && isOverlayEntry(history.state)) {
       overlaySteppingBack = true;
       history.back();
-    } else if (splitState.panels[0]) {
-      updateHash();
-    } else {
+    } else if (showSettings) {
+      // Settings is still open on top; its entry stays the current one.
+    } else if (showSplash) {
       clearHash();
+    } else {
+      updateHash();
     }
   }
 
-  // The URL of the view under Settings: the overview has none, Logs has
-  // its own, and an app view has its layout hash.
+  // Shows Logs over the current view and remembers whether that view was
+  // the overview, so closeLogs can return to it.
+  function showLogsView() {
+    if (!showLogs) splashUnderLogs = showSplash;
+    showLogs = true;
+    showSplash = false;
+  }
+
+  // The URL of the view now on top: Settings and Logs have their own, an
+  // app view has its layout hash, and the overview has none.
   function syncEntryToView() {
-    const viewHash = showLogs ? '#logs' : (showSplash ? '' : layoutHash());
+    let viewHash = showSplash ? '' : layoutHash();
+    if (showLogs) viewHash = '#logs';
+    if (showSettings) viewHash = '#settings';
     if (location.hash !== viewHash) {
       history.replaceState(NAV_STATE, '', viewHash || location.pathname + location.search);
     }
@@ -986,8 +1002,7 @@
 
   async function openLogs() {
     await loadLogs();
-    showLogs = true;
-    showSplash = false;
+    showLogsView();
     navigateHash('#logs', true, OVERLAY_STATE);
   }
 
@@ -1019,7 +1034,7 @@
       return true;
     }
     if (hash === 'logs') {
-      loadLogs().then(() => { showLogs = true; showSplash = false; });
+      loadLogs().then(showLogsView);
       return true;
     }
     if (hash === 'overview') {
