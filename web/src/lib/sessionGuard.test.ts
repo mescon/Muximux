@@ -101,7 +101,13 @@ describe('sessionGuard', () => {
       { ok: true, type: 'basic', status: 200, json: async () => ({ authenticated: false }) },
     ])('re-enters Forward Auth through the current document: %j', async (response) => {
       authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
-      const reload = vi.fn();
+      const reload = vi.fn(() => {
+        // The proxy returns to the dashboard without the original fragment.
+        vi.stubGlobal('location', realLocation);
+        expect(location.hash).toBe('');
+        expect(restoreResumeHash()).toBe(true);
+        expect(location.hash).toBe('#series');
+      });
       vi.stubGlobal('location', { hash: '#series', reload });
       const fetchMock = vi.fn().mockResolvedValue(response);
       vi.stubGlobal('fetch', fetchMock);
@@ -112,7 +118,6 @@ describe('sessionGuard', () => {
       expect(fetchMock).toHaveBeenCalledWith('/api/auth/status', { cache: 'no-store', redirect: 'manual' });
       expect(reload).toHaveBeenCalledTimes(1);
       expect(handler).not.toHaveBeenCalled();
-      expect(restoreResumeHash()).toBe(false);
     });
 
     it('does not reload Forward Auth on a proxy outage', async () => {
