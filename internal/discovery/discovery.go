@@ -276,20 +276,18 @@ func (s *Service) status(ctx context.Context) StatusResult {
 			Strategy:   cfg.NetworkStrategy,
 		}
 	}
-	if !clientPresent {
-		// NewService failed to build a client; surface the error.
-		return cached
+	// Cache covers the expensive probes (ping, version, self-detect).
+	// A missing client means NewService failed to build one; the cache
+	// then holds the error to surface.
+	r := cached
+	if clientPresent && (time.Since(cachedAt) >= statusCacheTTL || cached.Endpoint == "") {
+		r = s.refreshStatus(ctx)
 	}
-	if time.Since(cachedAt) < statusCacheTTL && cached.Endpoint != "" {
-		// Cache covers the expensive probes (ping, version, self-
-		// detect). Divergence + refresh-success timestamps are cheap
-		// to read; keep them current on every call so the banner
-		// transitions promptly when a new divergence fires inside the
-		// cache window.
-		s.fillRefreshTelemetry(&cached)
-		return cached
-	}
-	return s.refreshStatus(ctx)
+	// Divergence + refresh-success timestamps are cheap to read; stamp
+	// them on every path so the banner transitions promptly inside the
+	// cache window and stays up while the daemon is unreachable.
+	s.fillRefreshTelemetry(&r)
+	return r
 }
 
 // fillRefreshTelemetry stamps the live divergence + refresh-success

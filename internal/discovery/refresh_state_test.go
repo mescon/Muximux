@@ -122,3 +122,28 @@ func TestFillRefreshTelemetry_ExposesAllFields(t *testing.T) {
 		t.Errorf("LastRefreshSuccessAt empty after success tick")
 	}
 }
+
+// A daemon that cannot be reached must not hide a recorded divergence:
+// the Settings banner reads the counter from Status, and the daemon being
+// down is a likely moment for the proxy to have diverged.
+func TestStatus_KeepsDivergenceWhenDaemonUnreachable(t *testing.T) {
+	svc := NewService(&config.DiscoveryDockerConfig{
+		Enabled:  true,
+		Endpoint: "unix://" + t.TempDir() + "/no-such.sock",
+	})
+	svc.RecordDivergence()
+
+	// First call probes the daemon; the second is served from the cache.
+	for _, call := range []string{"probe", "cached"} {
+		r := svc.Status(t.Context())
+		if r.Reachable {
+			t.Fatalf("%s: daemon should be unreachable", call)
+		}
+		if r.Divergences != 1 {
+			t.Errorf("%s: Divergences = %d, want 1", call, r.Divergences)
+		}
+		if r.LastDivergenceAt == "" {
+			t.Errorf("%s: LastDivergenceAt empty", call)
+		}
+	}
+}
