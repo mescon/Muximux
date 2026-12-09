@@ -49,7 +49,7 @@ vi.mock('./lib/websocketStore', async () => {
 const docker = vi.hoisted(() => ({ refreshDockerState: vi.fn(() => Promise.resolve()) }));
 vi.mock('./lib/dockerStateStore', async (orig) => ({ ...(await orig<object>()), ...docker }));
 
-vi.mock('./lib/logStore', () => ({ initLogStore: vi.fn() }));
+vi.mock('./lib/logStore', async (orig) => ({ ...(await orig<object>()), initLogStore: vi.fn() }));
 
 const theme = vi.hoisted(() => ({ loadCustomThemesFromServer: vi.fn(), syncFromConfig: vi.fn() }));
 vi.mock('./lib/themeStore', async (orig) => ({ ...(await orig<object>()), ...theme }));
@@ -198,6 +198,106 @@ describe('App navigation history', () => {
     await mountAndLogin(makeConfig());
     await screen.findByTestId('frame-a');
     expect(location.hash).toBe('#a');
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['open-settings', '#settings'],
+    ['open-logs', '#logs'],
+  ])('returns to the overview on Back after %s from the overview', async (button, hash) => {
+    await loggedIn();
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId(button));
+    await waitFor(() => expect(location.hash).toBe(hash), { timeout: 5000 });
+    expect(push).toHaveBeenCalledTimes(1);
+    history.back();
+    await waitFor(() => expect(location.hash).toBe(''));
+    await screen.findByTestId('splash');
+  });
+
+  it('steps back when Settings closes, so Back does not reopen it', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('select-a'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    await fireEvent.click(screen.getByTestId('open-settings'));
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    expect(push).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('settings')).toBeNull();
+    await screen.findByTestId('frame-a');
+    // Back now leaves the app for the overview, not for Settings.
+    history.back();
+    await waitFor(() => expect(location.hash).toBe(''));
+    await screen.findByTestId('splash');
+    expect(screen.queryByTestId('settings')).toBeNull();
+  });
+
+  it('steps back to the overview when Settings opened from it closes', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('open-settings'));
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe(''));
+    expect(push).not.toHaveBeenCalled();
+    await screen.findByTestId('splash');
+  });
+
+  it('returns to the open app when Logs is toggled off, without a new entry', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('select-a'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#logs'), { timeout: 5000 });
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#a'));
+    expect(push).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('splash')).toBeNull();
+    await screen.findByTestId('frame-a');
+    // Back leaves the app for the overview, not for Logs.
+    history.back();
+    await waitFor(() => expect(location.hash).toBe(''));
+    await screen.findByTestId('splash');
+  });
+
+  it('keeps the Settings entry when Logs closes underneath an open Settings', async () => {
+    await loggedIn();
+    await fireEvent.click(screen.getByTestId('open-settings'));
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#logs'), { timeout: 5000 });
+    await fireEvent.click(screen.getByTestId('open-logs'));
+    await waitFor(() => expect(location.hash).toBe('#settings'));
+    expect(screen.getByTestId('settings')).toBeTruthy();
+    // Settings still steps back to the overview when it closes.
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe(''));
+    expect(push).not.toHaveBeenCalled();
+    await screen.findByTestId('splash');
+  });
+
+  it('adds an entry when Settings closes on an entry it did not push', async () => {
+    await loggedIn();
+    setHash('#settings');
+    await screen.findByTestId('settings', {}, { timeout: 5000 });
+    const push = vi.spyOn(history, 'pushState');
+    await fireEvent.click(screen.getByTestId('settings-discard'));
+    await waitFor(() => expect(location.hash).toBe(''));
+    expect(push).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the current entry when Settings reopens after a reload', async () => {
+    sessionStorage.setItem('muximux_return_to', 'security');
+    const push = vi.spyOn(history, 'pushState');
+    await mountAndLogin(makeConfig());
+    await waitFor(() => expect(location.hash).toBe('#settings'), { timeout: 5000 });
     expect(push).not.toHaveBeenCalled();
   });
 });

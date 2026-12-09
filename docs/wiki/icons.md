@@ -104,7 +104,7 @@ The `color` field applies a color tint to Lucide icons. It has no effect on othe
 
 The `background` field sets a custom background color behind the icon. By default, Muximux uses the app's accent `color` as the icon background. `background` overrides that default for the icon only. It does not change the app's accent color elsewhere (tab indicator, sidebar highlight).
 
-The background shows only when `show_icon_background` is enabled in the navigation settings. An app with `force_icon_background: true` always shows it.
+The background shows only when `show_icon_background` is enabled in the navigation settings. An app with `force_icon_background: true` always shows it. Both settings apply to the navigation bar and to the icons on the overview.
 
 ### Invert
 

@@ -160,6 +160,15 @@ When Muximux loads with a hash in the URL, it skips the splash screen. It opens 
 
 The URL hash updates automatically when you switch apps or toggle split view. You can copy the current URL at any time to get a direct link.
 
+### Back and Forward
+
+The browser's Back and Forward buttons move between the views that you opened in Muximux:
+
+- Each app that you open, and each change of the split view, adds a history entry. Back returns to the view before it. From the first app that you opened, Back returns to the overview.
+- Logs has the address `#logs`. Settings has the address `#settings`. Each adds a history entry when you open it, so Back from Logs or Settings returns to the view that you came from.
+- When you close Settings or Logs, Muximux goes back to the entry below it, which is the view that you came from. Back then does not open Settings or Logs again. Forward does. This applies when you opened Settings or Logs from inside Muximux. If you opened them from a bookmark or typed the address, closing adds a history entry instead, and Back opens them again.
+- The app that Muximux opens at startup (the default app or a bookmarked hash) does not add an entry. Back from that app leaves Muximux.
+
 ---
 
 ## Scale

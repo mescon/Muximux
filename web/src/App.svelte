@@ -34,7 +34,7 @@
   import { installNavigationBridge } from './lib/navigationBridge';
   import { applyFrameLink, reportFramedLoad, restoreFrame } from './lib/framedLoad';
   import { applyHashPaths, parseHashRoute } from './lib/hashRoute';
-  import { NAV_STATE } from './lib/navHistory';
+  import { NAV_STATE, OVERLAY_STATE, isOverlayEntry } from './lib/navHistory';
   import { applyLinkHash, applyNavigate, consumeDeepLink, deepLinkKey, installFramePaneTracker, isFrameVisible, layoutHash, type DeepLinks } from './lib/linkNavigation';
   import { applyConfigLocale } from './lib/localeStore';
   import * as m from '$lib/paraglide/messages.js';
@@ -171,7 +171,10 @@
     if (!template) return 'Muximux';
 
     let appTitle: string;
-    if (splitState.enabled) {
+    if (showLogs) {
+      // Logs covers the app view; the app keeps its panel underneath.
+      appTitle = '';
+    } else if (splitState.enabled) {
       const left = splitState.panels[0]?.name || m.common_select();
       const right = splitState.panels[1]?.name || m.common_select();
       appTitle = `${left} :: ${right}`;
@@ -437,7 +440,16 @@
     // hash) goes through its unsaved-changes prompt first. If Settings stays
     // open (prompt or a save in flight), nothing else changes and its hash
     // is put back (replaceState fires no hashchange, so this does not loop).
+    window.addEventListener('popstate', () => {
+      if (!overlaySteppingBack) return;
+      overlaySteppingBack = false;
+      // popstate and hashchange of one traversal fire in the same task.
+      skipNextHashChange = true;
+      setTimeout(() => { skipNextHashChange = false; }, 0);
+      syncEntryToView();
+    });
     window.addEventListener('hashchange', () => {
+      if (skipNextHashChange) { skipNextHashChange = false; return; }
       if (!settingsAllowHashChange(location.hash, showSettings, closeSettings)) {
         history.replaceState(NAV_STATE, '', '#settings');
         currentNavHash = '#settings';
@@ -526,7 +538,7 @@
       if (returnTo) {
         sessionStorage.removeItem('muximux_return_to');
         settingsInitialTab = returnTo as typeof settingsInitialTab;
-        openSettings();
+        openSettings(false);
       }
 
       showDefaultApp();
@@ -608,7 +620,7 @@
       if (returnTo) {
         sessionStorage.removeItem('muximux_return_to');
         settingsInitialTab = returnTo as typeof settingsInitialTab;
-        openSettings();
+        openSettings(false);
       }
 
       showDefaultApp();
@@ -834,6 +846,14 @@
   // (pushState -- creates a back-button entry) from "update the same view"
   // (replaceState -- no new entry).
   let currentNavHash = '';
+  // Set while a Settings close is followed by its own navigation.
+  let settingsCloseKeepsEntry = false;
+  // Set from the history.back() that closes Settings or Logs until its popstate.
+  let overlaySteppingBack = false;
+  // Whether the overview was showing when Logs opened over it.
+  let splashUnderLogs = false;
+  // The hashchange of that same traversal needs no handling.
+  let skipNextHashChange = false;
 
   // Whether an app frame is the one shown, with nothing covering it.
   function frameVisible(frame: HTMLIFrameElement): boolean {
@@ -860,9 +880,9 @@
     });
   }
 
-  function navigateHash(newHash: string, preserveOverview = false) {
+  function navigateHash(newHash: string, preserveOverview = false, pushedState: object = NAV_STATE) {
     if (newHash !== currentNavHash && (currentNavHash !== '' || preserveOverview)) {
-      history.pushState(NAV_STATE, '', newHash);
+      history.pushState(pushedState, '', newHash);
     } else {
       history.replaceState(NAV_STATE, '', newHash);
     }
@@ -908,29 +928,82 @@
     }
     settingsInitialTab = 'general';
     settingsEditAppName = null;
-    if (location.hash === '#settings') { if (splitState.panels[0]) updateHash(); else clearHash(); }
+    if (location.hash !== '#settings') return;
+    if (settingsCloseKeepsEntry || !isOverlayEntry(history.state)) {
+      if (splitState.panels[0]) updateHash(); else clearHash();
+      return;
+    }
+    // Settings sits on an entry Muximux pushed over the view below: step
+    // back to that entry, so Back does not reopen Settings. The popstate
+    // handler then lines the entry's URL up with the view.
+    overlaySteppingBack = true;
+    history.back();
+  }
+
+  // Logs covers the view it was opened from. Closing it returns to that
+  // view (the open app, else the overview), the same way as Settings.
+  function closeLogs() {
+    showLogs = false;
+    // Back to what Logs covered: the overview, or the app view when a pane
+    // (either one) still holds an app.
+    showSplash = splashUnderLogs || !(splitState.panels[0] || splitState.panels[1]);
+    if (location.hash === '#logs' && isOverlayEntry(history.state)) {
+      overlaySteppingBack = true;
+      history.back();
+    } else if (showSettings) {
+      // Settings is still open on top; its entry stays the current one.
+    } else if (showSplash) {
+      clearHash();
+    } else {
+      updateHash();
+    }
+  }
+
+  // Shows Logs over the current view and remembers whether that view was
+  // the overview, so closeLogs can return to it.
+  function showLogsView() {
+    if (!showLogs) splashUnderLogs = showSplash;
+    showLogs = true;
+    showSplash = false;
+  }
+
+  // The URL of the view now on top: Settings and Logs have their own, an
+  // app view has its layout hash, and the overview has none.
+  function syncEntryToView() {
+    let viewHash = showSplash ? '' : layoutHash();
+    if (showLogs) viewHash = '#logs';
+    if (showSettings) viewHash = '#settings';
+    if (location.hash !== viewHash) {
+      history.replaceState(NAV_STATE, '', viewHash || location.pathname + location.search);
+    }
+    currentNavHash = viewHash;
   }
 
   function navigateHome() {
-    if (!closeSettings()) return;
+    // Going home adds its own entry; Settings must not step back first.
+    settingsCloseKeepsEntry = true;
+    const closed = closeSettings();
+    settingsCloseKeepsEntry = false;
+    if (!closed) return;
     showSplash = true;
     showLogs = false;
     resetSplit();
     clearHash();
   }
 
-  async function openSettings() {
+  // preserveOverview: opened by the user, so the overview keeps its own
+  // history entry and Back returns to it. The reopen after a reload passes
+  // false and reuses the current entry.
+  async function openSettings(preserveOverview = true) {
     await loadSettings();
     showSettings = true;
-    navigateHash('#settings');
+    navigateHash('#settings', preserveOverview, OVERLAY_STATE);
   }
 
   async function openLogs() {
     await loadLogs();
-    showLogs = true;
-    showSplash = false;
-    resetSplit();
-    navigateHash('#logs');
+    showLogsView();
+    navigateHash('#logs', true, OVERLAY_STATE);
   }
 
   /** Try to select the app whose slug matches the URL hash (e.g. /#plex, /#my-cool-app, /#plex+sonarr).
@@ -961,7 +1034,7 @@
       return true;
     }
     if (hash === 'logs') {
-      loadLogs().then(() => { showLogs = true; showSplash = false; });
+      loadLogs().then(showLogsView);
       return true;
     }
     if (hash === 'overview') {
@@ -1106,7 +1179,7 @@
         if (!settingsRef?.handleEscape()) closeSettings();
       }
       else if (showShortcuts) showShortcuts = false;
-      else if (showLogs) { showLogs = false; showSplash = !splitState.panels[0]; if (splitState.panels[0]) updateHash(); else clearHash(); }
+      else if (showLogs) { closeLogs(); }
       else if (!showSplash && currentApp) showSplash = true;
       return;
     }
@@ -1138,7 +1211,7 @@
         navigateHome();
         break;
       case 'logs':
-        if (showLogs) { showLogs = false; showSplash = !splitState.panels[0]; if (splitState.panels[0]) updateHash(); else clearHash(); } else openLogs();
+        if (showLogs) { closeLogs(); } else openLogs();
         break;
       case 'refresh':
         refreshActiveApp();
@@ -1233,7 +1306,7 @@
         onsearch={() => { loadCommandPalette().then(() => showCommandPalette = true); }}
         onsplash={() => { if (showSplash && splitState.panels[0]) { showSplash = false; } else { navigateHome(); } }}
         onsettings={() => { if (showSettings) closeSettings(); else openSettings(); }}
-        onlogs={() => { if (showLogs) { showLogs = false; showSplash = !splitState.panels[0]; if (splitState.panels[0]) updateHash(); else clearHash(); } else openLogs(); }}
+        onlogs={() => { if (showLogs) { closeLogs(); } else openLogs(); }}
         onlogout={handleLogout}
         splitEnabled={splitState.enabled}
         splitOrientation={splitState.orientation}
@@ -1258,7 +1331,7 @@
       {#if showSplash && !$isFullscreen}
         <Splash {apps} {config} onselect={(app, e) => selectApp(app, e)} onsettings={$isAdmin ? () => openSettings() : undefined} onabout={() => { settingsInitialTab = 'about'; openSettings(); }} />
       {:else if showLogs && LogsComponent}
-        <LogsComponent onclose={() => { showLogs = false; showSplash = !splitState.panels[0]; if (location.hash === '#logs') { if (splitState.panels[0]) updateHash(); else clearHash(); } }} />
+        <LogsComponent onclose={closeLogs} />
       {:else if $isFullscreen && !currentApp}
         <Splash {apps} {config} onselect={(app, e) => selectApp(app, e)} onsettings={$isAdmin ? () => openSettings() : undefined} onabout={() => { settingsInitialTab = 'about'; openSettings(); }} />
       {/if}

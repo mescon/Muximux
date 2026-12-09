@@ -317,6 +317,8 @@ auth:
 
 If sign-in at the provider fails or is cancelled, Muximux sends the browser back to the login page. The page gets a short code and shows a message. The codes are: `oidc_denied` when the user cancelled at the provider, `oidc_state` when the sign-in request expired or was already used (for example after pressing Back), and `oidc_failed` for anything else. The details are in the Muximux log, not in the URL.
 
+When sign-in starts, the provider's page replaces the Muximux login page in the browser history. After a successful sign-in, Back from Muximux goes to the page that you visited before Muximux, not to the login page.
+
 If the provider is down and you are locked out, set `disable_local_login: false` in `config.yaml` and restart Muximux.
 
 ### Back-channel logout
