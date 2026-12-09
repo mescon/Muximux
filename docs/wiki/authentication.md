@@ -188,6 +188,14 @@ When forward auth is enabled, Muximux does not show a login form. Some users rea
 
 A username/password form would only confuse people here. Forward auth delegates all authentication to the reverse proxy, so there are no local credentials to enter.
 
+### When the Proxy Session Expires
+
+The proxy session can end while Muximux is open. Muximux checks its session before it opens an app and when you return to the tab. If the proxy answers that check with a redirect or with 401, Muximux reloads the page. The proxy then shows its sign-in page. After you sign in, Muximux opens the app that was open before.
+
+Muximux does not reload when the proxy is not available (a 502 or a network error). The dashboard stays open.
+
+Muximux reloads for this reason one time each minute at most. If your proxy answers the check with a redirect while the session is still valid, the dashboard reloads one time and then stays open.
+
 ### Typical Setup with Authelia
 
 Your reverse proxy (Nginx, Traefik, Caddy) authenticates users through Authelia. It then forwards the request to Muximux with identity headers. Muximux reads these headers and creates a session.

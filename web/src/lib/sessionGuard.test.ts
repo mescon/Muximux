@@ -120,6 +120,55 @@ describe('sessionGuard', () => {
       expect(handler).not.toHaveBeenCalled();
     });
 
+    it.each([
+      { ok: false, type: 'opaqueredirect', status: 0 },
+      { ok: false, type: 'basic', status: 401 },
+    ])('reloads once a minute at most when the proxy keeps answering the probe itself: %j', async (response) => {
+      authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
+      const reload = vi.fn();
+      vi.stubGlobal('location', { hash: '', reload });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+      const handler = vi.fn();
+      onSessionEnded(handler);
+      expect(await ensureSession({ force: true })).toBe('ended');
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      // The reload came back to the dashboard: a new page, still signed in.
+      resetSessionGuardForTest();
+      onSessionEnded(handler);
+      expect(await ensureSession({ force: true })).toBe('unknown');
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(handler).not.toHaveBeenCalled();
+
+      vi.setSystemTime(Date.now() + FRESH_MS);
+      expect(await ensureSession({ force: true })).toBe('ended');
+      expect(reload).toHaveBeenCalledTimes(2);
+    });
+
+    it('still reloads when the signed-out answer follows a proxy reload', async () => {
+      authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
+      const reload = vi.fn();
+      vi.stubGlobal('location', { hash: '', reload });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, type: 'opaqueredirect', status: 0 }));
+      expect(await ensureSession({ force: true })).toBe('ended');
+      resetSessionGuardForTest();
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, type: 'basic', status: 200, json: async () => ({ authenticated: false }) }));
+      expect(await ensureSession({ force: true })).toBe('ended');
+      expect(reload).toHaveBeenCalledTimes(2);
+    });
+
+    it('reloads without a counter when storage is unavailable', async () => {
+      authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
+      const reload = vi.fn();
+      vi.stubGlobal('location', { hash: '', reload });
+      vi.stubGlobal('sessionStorage', undefined);
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, type: 'basic', status: 401 }));
+      expect(await ensureSession({ force: true })).toBe('ended');
+      resetSessionGuardForTest();
+      expect(await ensureSession({ force: true })).toBe('ended');
+      expect(reload).toHaveBeenCalledTimes(2);
+    });
+
     it('does not reload Forward Auth on a proxy outage', async () => {
       authState.update(state => ({ ...state, authMethod: 'forward_auth' }));
       const reload = vi.fn();
