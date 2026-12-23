@@ -21,7 +21,130 @@ func newTestGatewayAuthHandler(t *testing.T, sites []config.GatewaySite) (*Gatew
 	cfg.Server.GatewaySites = sites
 	store := auth.NewSessionStore("muximux_session", time.Hour, false)
 	t.Cleanup(func() { store.Close() })
-	return NewGatewayAuthHandler(store, cfg, &sync.RWMutex{}, "https://muximux.example.com"), store
+	return NewGatewayAuthHandler(store, testUserResolver(store, auth.NewUserStore()), cfg, &sync.RWMutex{}, "https://muximux.example.com"), store
+}
+
+// testUserResolver is the resolver the server wires in: the auth
+// middleware's UserForSession over the given stores. With an empty user
+// store a session resolves to its own data, as for a session-only user.
+func testUserResolver(store *auth.SessionStore, users *auth.UserStore) func(*auth.Session) *auth.User {
+	return auth.NewMiddleware(&auth.AuthConfig{Method: auth.AuthMethodBuiltin}, store, users).UserForSession
+}
+
+// forwardAs sends one forward-auth request for host with the session.
+func forwardAs(h *GatewayAuthHandler, host, sessionID string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/forward", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("X-Forwarded-Host", host)
+	req.AddCookie(&http.Cookie{Name: "muximux_session", Value: sessionID})
+	w := httptest.NewRecorder()
+	h.Forward(w, req)
+	return w
+}
+
+// A role change or a group removal applies to a session that was opened
+// before it, and the backend never receives the old role
+// (GHSA-qh54-82m2-43p9).
+func TestGatewayAuth_UsesCurrentRoleAndGroups(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Server.GatewaySites = []config.GatewaySite{
+		{Domain: "admin.example.com", BackendURL: "http://10.0.0.5:80", RequireAuth: true, MinRole: auth.RoleAdmin},
+		{Domain: "ops.example.com", BackendURL: "http://10.0.0.6:80", RequireAuth: true, AllowedGroups: []string{"ops"}},
+		{Domain: "open.example.com", BackendURL: "http://10.0.0.7:80", RequireAuth: true},
+	}
+	store := auth.NewSessionStore("muximux_session", time.Hour, false)
+	t.Cleanup(func() { store.Close() })
+	users := auth.NewUserStore()
+	for _, u := range []*auth.User{
+		{ID: "alice", Username: "alice", Role: auth.RoleAdmin},
+		{ID: "bob", Username: "bob", Role: auth.RoleUser, Groups: []string{"ops"}},
+	} {
+		if err := users.Add(u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := NewGatewayAuthHandler(store, testUserResolver(store, users), cfg, &sync.RWMutex{}, "https://muximux.example.com")
+
+	alice, _ := store.Create("alice", "alice", auth.RoleAdmin)
+	bob, _ := store.Create("bob", "bob", auth.RoleUser)
+	bob.Data = map[string]interface{}{"groups": []string{"ops"}}
+
+	if w := forwardAs(h, "admin.example.com", alice.ID); w.Code != http.StatusOK || w.Header().Get("X-Muximux-Role") != auth.RoleAdmin {
+		t.Fatalf("admin before demotion: code %d, role %q", w.Code, w.Header().Get("X-Muximux-Role"))
+	}
+	if w := forwardAs(h, "ops.example.com", bob.ID); w.Code != http.StatusOK {
+		t.Fatalf("group member before removal: code %d", w.Code)
+	}
+
+	if err := users.Update(&auth.User{ID: "alice", Username: "alice", Role: auth.RoleUser}); err != nil {
+		t.Fatal(err)
+	}
+	if err := users.Update(&auth.User{ID: "bob", Username: "bob", Role: auth.RoleUser}); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := forwardAs(h, "admin.example.com", alice.ID); w.Code != http.StatusForbidden {
+		t.Errorf("demoted admin with the old session: got %d, want 403", w.Code)
+	} else if got := w.Header().Get("X-Muximux-Role"); got != "" {
+		t.Errorf("a denied request carries role header %q", got)
+	}
+	if w := forwardAs(h, "ops.example.com", bob.ID); w.Code != http.StatusForbidden {
+		t.Errorf("removed group member with the old session: got %d, want 403", w.Code)
+	}
+	// Where the demoted user may still go, the backend sees the new role.
+	if w := forwardAs(h, "open.example.com", alice.ID); w.Code != http.StatusOK || w.Header().Get("X-Muximux-Role") != auth.RoleUser {
+		t.Errorf("demoted admin on an open site: code %d, role %q, want 200 and %q", w.Code, w.Header().Get("X-Muximux-Role"), auth.RoleUser)
+	}
+}
+
+// A promotion also applies to a session that is already open.
+func TestGatewayAuth_PromotionAppliesToOpenSession(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Server.GatewaySites = []config.GatewaySite{
+		{Domain: "admin.example.com", BackendURL: "http://10.0.0.5:80", RequireAuth: true, MinRole: auth.RoleAdmin},
+	}
+	store := auth.NewSessionStore("muximux_session", time.Hour, false)
+	t.Cleanup(func() { store.Close() })
+	users := auth.NewUserStore()
+	if err := users.Add(&auth.User{ID: "carol", Username: "carol", Role: auth.RoleUser}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewGatewayAuthHandler(store, testUserResolver(store, users), cfg, &sync.RWMutex{}, "https://muximux.example.com")
+	sess, _ := store.Create("carol", "carol", auth.RoleUser)
+	if w := forwardAs(h, "admin.example.com", sess.ID); w.Code != http.StatusForbidden {
+		t.Fatalf("user on an admin site: got %d, want 403", w.Code)
+	}
+	if err := users.Update(&auth.User{ID: "carol", Username: "carol", Role: auth.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	if w := forwardAs(h, "admin.example.com", sess.ID); w.Code != http.StatusOK {
+		t.Errorf("promoted user with the old session: got %d, want 200", w.Code)
+	}
+}
+
+// A session that resolves to no user is refused, also on a site with no
+// role or group limit.
+func TestGatewayAuth_UnresolvedUserIsDenied(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Server.GatewaySites = []config.GatewaySite{
+		{Domain: "open.example.com", BackendURL: "http://10.0.0.7:80", RequireAuth: true},
+	}
+	store := auth.NewSessionStore("muximux_session", time.Hour, false)
+	t.Cleanup(func() { store.Close() })
+	sess, _ := store.Create("u1", "alice", auth.RoleAdmin)
+	for name, resolve := range map[string]func(*auth.Session) *auth.User{
+		"no resolver":          nil,
+		"resolver returns nil": func(*auth.Session) *auth.User { return nil },
+	} {
+		h := NewGatewayAuthHandler(store, resolve, cfg, &sync.RWMutex{}, "https://muximux.example.com")
+		w := forwardAs(h, "open.example.com", sess.ID)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s: got %d, want 403", name, w.Code)
+		}
+		if got := w.Header().Get("X-Muximux-User"); got != "" {
+			t.Errorf("%s: a denied request carries user header %q", name, got)
+		}
+	}
 }
 
 func TestGatewayAuth_RejectsNonGet(t *testing.T) {
@@ -115,7 +238,7 @@ func TestGatewayAuth_AnonymousReturns503WhenNoDashboardURL(t *testing.T) {
 	}
 	store := auth.NewSessionStore("muximux_session", time.Hour, false)
 	t.Cleanup(func() { store.Close() })
-	h := NewGatewayAuthHandler(store, cfg, &sync.RWMutex{}, "") // no dashboard URL
+	h := NewGatewayAuthHandler(store, testUserResolver(store, auth.NewUserStore()), cfg, &sync.RWMutex{}, "") // no dashboard URL
 
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/forward", nil)
 	req.RemoteAddr = "127.0.0.1:54321"
@@ -408,7 +531,7 @@ func BenchmarkGatewayAuth_ValidSessionHot(b *testing.B) {
 	}
 	store := auth.NewSessionStore("muximux_session", time.Hour, false)
 	defer store.Close()
-	h := NewGatewayAuthHandler(store, cfg, &sync.RWMutex{}, "https://muximux.example.com")
+	h := NewGatewayAuthHandler(store, testUserResolver(store, auth.NewUserStore()), cfg, &sync.RWMutex{}, "https://muximux.example.com")
 	sess, err := store.Create("u1", "alice", auth.RoleUser)
 	if err != nil {
 		b.Fatalf("Create session: %v", err)
@@ -441,7 +564,7 @@ func BenchmarkGatewayAuth_AnonymousRedirect(b *testing.B) {
 	}
 	store := auth.NewSessionStore("muximux_session", time.Hour, false)
 	defer store.Close()
-	h := NewGatewayAuthHandler(store, cfg, &sync.RWMutex{}, "https://muximux.example.com")
+	h := NewGatewayAuthHandler(store, testUserResolver(store, auth.NewUserStore()), cfg, &sync.RWMutex{}, "https://muximux.example.com")
 
 	b.ReportAllocs()
 	b.ResetTimer()
