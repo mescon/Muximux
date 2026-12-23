@@ -887,19 +887,28 @@ describe('AppFrame', () => {
     });
 
     it('a fragment-only deep link keeps the frame shown without a spinner', async () => {
-      const app = makeApp({ url: 'https://example.com/web/index.html' });
-      const r = render(AppFrame, { props: { app } });
-      const iframe = r.container.querySelector('iframe') as HTMLIFrameElement;
-      await fireEvent.load(iframe);
-      await waitFor(() => expect(iframe.classList.contains('app-frame-ready')).toBe(true));
-      await r.rerender({ app, deepLink: { url: 'https://example.com/web/index.html#!/item?id=1', seq: 1 } });
-      await waitFor(() => expect(iframe.getAttribute('src')).toBe('https://example.com/web/index.html#!/item?id=1'));
-      expect(iframe.classList.contains('app-frame-ready')).toBe(true);
-      expect(r.container.querySelector('.animate-spin')).toBeNull();
-      // A second fragment change is compared against the last assigned URL.
-      await r.rerender({ app, deepLink: { url: 'https://example.com/web/index.html#!/home', seq: 2 } });
-      await waitFor(() => expect(iframe.getAttribute('src')).toBe('https://example.com/web/index.html#!/home'));
-      expect(r.container.querySelector('.animate-spin')).toBeNull();
+      // Fake timers, like the tests above: the frame becomes ready in an
+      // animation frame, and jsdom's real one is late after a test that
+      // moved a fake clock forward.
+      vi.useFakeTimers();
+      try {
+        const app = makeApp({ url: 'https://example.com/web/index.html' });
+        const r = render(AppFrame, { props: { app } });
+        const iframe = r.container.querySelector('iframe') as HTMLIFrameElement;
+        await fireEvent.load(iframe);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(iframe.classList.contains('app-frame-ready')).toBe(true);
+        await r.rerender({ app, deepLink: { url: 'https://example.com/web/index.html#!/item?id=1', seq: 1 } });
+        expect(iframe.getAttribute('src')).toBe('https://example.com/web/index.html#!/item?id=1');
+        expect(iframe.classList.contains('app-frame-ready')).toBe(true);
+        expect(r.container.querySelector('.animate-spin')).toBeNull();
+        // A second fragment change is compared against the last assigned URL.
+        await r.rerender({ app, deepLink: { url: 'https://example.com/web/index.html#!/home', seq: 2 } });
+        expect(iframe.getAttribute('src')).toBe('https://example.com/web/index.html#!/home');
+        expect(r.container.querySelector('.animate-spin')).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
   });
