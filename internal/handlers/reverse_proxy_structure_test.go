@@ -340,6 +340,9 @@ func TestInterceptorOnlyAfterRealHead(t *testing.T) {
 		{"xml declaration", `<?xml version="1.0"?><html><head></head>`, `<?xml version="1.0"?><html><head>`},
 		{"metadata before the head tag", `<!doctype html><meta charset="utf-8"><link rel="icon" href="a>b"><title>a <head> b</title><style>p{}</style><head><script>fetch("/api")</script>`,
 			`<!doctype html><meta charset="utf-8"><link rel="icon" href="a>b"><title>a <head> b</title><style>p{}</style><head>`},
+		{"a longer name does not end the block", `<style>p::before{content:"</stylesheet><head>"}</style><title>a</titles><head></title><head><p>`,
+			`<style>p::before{content:"</stylesheet><head>"}</style><title>a</titles><head></title><head>`},
+		{"end tag with a quoted >", `<script>var a=1;</script data-x="><head>"><head><title>t</title>`, `<script>var a=1;</script data-x="><head>"><head>`},
 		{"script with a comment marker only", "<script><!--\nvar a=1;\n//--></script><head><title>t</title>", "<script><!--\nvar a=1;\n//--></script><head>"},
 		// Text whose length changes in a Unicode lower-casing, before the
 		// head tag: the insert offset must still be in the original bytes.

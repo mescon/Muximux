@@ -1768,19 +1768,32 @@ func rawTextBlockEnd(b []byte) int {
 			break
 		}
 	}
-	closing := bytes.Index(b[open:], append([]byte("</"), name...))
-	if closing < 0 {
-		return -1
+	// The end tag is "</name" followed by white space, "/" or ">", so
+	// "</stylesheet" does not end a style element.
+	endTag := append([]byte("</"), name...)
+	closing := -1
+	for from := open; ; {
+		at := bytes.Index(b[from:], endTag)
+		if at < 0 {
+			return -1
+		}
+		after := from + at + len(endTag)
+		if after < len(b) && (b[after] == '>' || b[after] == '/' || isASCIISpace(b[after])) {
+			closing = from + at
+			break
+		}
+		from = after
 	}
-	body := b[open : open+closing]
+	body := b[open:closing]
 	if comment := bytes.Index(body, []byte("<!--")); comment >= 0 && bytes.Contains(body[comment:], []byte("<script")) {
 		return -1
 	}
-	closeEnd := bytes.IndexByte(b[open+closing:], '>')
+	// Like a start tag, an end tag ends at the first ">" outside quotes.
+	closeEnd := tagEnd(b[closing:])
 	if closeEnd < 0 {
 		return -1
 	}
-	return open + closing + closeEnd + 1
+	return closing + closeEnd
 }
 
 // hasTagName reports whether b starts with the start tag <name: the name
