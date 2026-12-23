@@ -2,6 +2,41 @@
 
 All notable changes to Muximux are documented in this file.
 
+## [3.7.7] - 2026-12-23
+
+### Security
+- **The proxy's content rewriter could turn escaped text into script**
+  (GHSA-65r7-gcq8-2fqw, high). For apps with `proxy: true`, the rewriter
+  removed or replaced text with patterns that also matched inside text a
+  user of the app wrote and the app escaped correctly. That could remove
+  the quotation mark that ends an attribute or a script string, so the
+  rest of the text became markup or code on the Muximux origin. A user of
+  a proxied app could run script as whoever read their text through the
+  dashboard, and create an admin account if that reader was a Muximux
+  admin. The rewriter now only inserts text: `integrity`, `crossorigin`
+  and CSP `http-equiv` attributes are renamed to `data-muximux-*` and not
+  removed, webpack's runtime SRI is disabled in place, import maps are no
+  longer encoded again, and the interceptor script goes only after the
+  document's own `<head>` tag. Thanks to @Misha-N for the report.
+- **Gateway sites kept the role and groups from sign-in**
+  (GHSA-qh54-82m2-43p9, medium). The gateway gate for `require_auth`
+  sites decided from the copy of the role and groups that the session took
+  at sign-in. A built-in user who was demoted or removed from a group
+  kept access to sites limited by `min_role` or `allowed_groups`, and the
+  backend kept receiving the old `X-Muximux-Role`, until the session
+  expired. The gate now reads the user record on each request, like the
+  dashboard. Thanks to @Yusufbek10 for the report.
+
+### Changed
+- **Proxied pages keep the tags the rewriter used to remove** -- a page
+  through `proxy: true` now contains `data-muximux-integrity`,
+  `data-muximux-crossorigin` and `data-muximux-http-equiv` attributes
+  where the proxy used to delete the attribute or the CSP `<meta>` tag.
+  Browsers ignore them.
+- **Dependencies updated** -- Svelte 5.62.0, Vite 8.4.4, DOMPurify 3.5.2,
+  marked 18.4.2, `golang.org/x/crypto` 0.61.0 and `golang.org/x/net`
+  0.64.0, which fixes GO-2026-7051.
+
 ## [3.7.6] - 2026-12-09
 
 ### Fixed

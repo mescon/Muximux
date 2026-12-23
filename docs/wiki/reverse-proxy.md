@@ -48,7 +48,7 @@ The proxy performs several layers of rewriting to make apps work at their new pa
 
 - Rewrites `href`, `src`, `action`, `poster`, `srcset`, `content`, and `data-*` attributes
 - Rewrites `<base href>` tags to point to the proxy path. Injects a `<base>` tag when the document has none, so that relative resource URLs (e.g. qBittorrent's `css/style.css`) resolve against the proxy prefix
-- Strips `<meta http-equiv="Content-Security-Policy">` tags, so that nonce requirements do not block the injected interceptor script
+- Disables `<meta http-equiv="Content-Security-Policy">` tags, so that nonce requirements do not block the injected interceptor script. Muximux renames the `http-equiv` attribute to `data-muximux-http-equiv`. The tag stays in the page
 
 ### CSS Content
 
@@ -56,7 +56,7 @@ The proxy performs several layers of rewriting to make apps work at their new pa
 
 ### JavaScript and JSON/XML Content
 
-- Strips SRI integrity checks (which break when content is modified)
+- Disables SRI integrity checks (which break when content is modified)
 - Rewrites absolute URLs pointing to the backend server
 - Rewrites base path configuration variables (e.g., `urlBase: ""` becomes `urlBase: "/proxy/sonarr"`)
 - Does **not** statically rewrite root-relative paths in JS/JSON/XML. The runtime interceptor (see below) handles these, to avoid corrupting URLs meant for third-party servers. One exception: ES module `import` and `export` specifiers (`from '/path'`) in JS are rewritten, because the browser loads modules without going through the interceptor
@@ -86,8 +86,12 @@ Some apps, like **Plex**, construct all their image and API URLs in JavaScript a
 
 ### SRI (Subresource Integrity)
 
-- Strips `integrity` attributes from HTML tags, since hashes become invalid after the content has been rewritten
+- Disables `integrity` and `crossorigin` attributes in HTML tags, since hashes become invalid after the content has been rewritten. Muximux renames them to `data-muximux-integrity` and `data-muximux-crossorigin`, and the browser ignores these names
 - Neutralizes dynamic SRI checks in JavaScript
+
+### Rewriting Does Not Remove Text
+
+The proxy changes a page as plain text. It cannot know if a match is markup or text that a user of the app wrote. For this reason a rewrite only adds text (the proxy prefix or a new attribute name). It never removes text, and it never changes a quotation mark. The page that the browser gets has the same tags and attributes as the page that the app sent.
 
 ### Gzip Handling
 

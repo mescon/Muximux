@@ -162,7 +162,7 @@ func TestContentRewriter(t *testing.T) {
 			targetPath:  "",
 			targetHost:  "",
 			input:       `window.Sonarr = { urlBase: '' };`,
-			expected:    `window.Sonarr = { urlBase: "/proxy/sonarr" };`,
+			expected:    `window.Sonarr = { urlBase: '/proxy/sonarr' };`,
 		},
 		{
 			name:        "skip _baseHref in minified Angular code",
@@ -186,7 +186,7 @@ func TestContentRewriter(t *testing.T) {
 			targetPath:  "",
 			targetHost:  "",
 			input:       `{baseHref=""}`,
-			expected:    `{baseHref= "/proxy/ups"}`,
+			expected:    `{baseHref="/proxy/ups"}`,
 		},
 		{
 			name:        "rewrite JSON baseHref key",
@@ -2446,9 +2446,9 @@ func TestRewriteCSSImports(t *testing.T) {
 			expected: `@import url(/proxy/app/vendor/normalize.css)`,
 		},
 		{
-			name:     "@import url quoted preserved",
+			name:     "@import url quoted",
 			input:    `@import url("/themes/dark.css")`,
-			expected: `@import url("/themes/dark.css")`,
+			expected: `@import url("/proxy/app/themes/dark.css")`,
 		},
 		{
 			name:     "already rewritten @import",
@@ -2813,19 +2813,31 @@ func TestStripIntegrity(t *testing.T) {
 		expected string
 	}{
 		{
-			name:     "strip integrity attribute",
+			// Attributes are renamed, never removed: the browser ignores a
+			// data-muximux-* attribute, and no quote leaves the document.
+			name:     "disable integrity and crossorigin attributes",
 			input:    `<script src="/app.js" integrity="sha256-abc123" crossorigin="anonymous"></script>`,
-			expected: `<script src="/app.js"></script>`,
+			expected: `<script src="/app.js" data-muximux-integrity="sha256-abc123" data-muximux-crossorigin="anonymous"></script>`,
 		},
 		{
-			name:     "strip dynamic SRI",
+			name:     "single-quoted integrity attribute",
+			input:    `<link rel='stylesheet' href='a.css' integrity='sha384-x'>`,
+			expected: `<link rel='stylesheet' href='a.css' data-muximux-integrity='sha384-x'>`,
+		},
+		{
+			name:     "a longer attribute name is not touched",
+			input:    `<div data-integrity="x" xcrossorigin="y"></div>`,
+			expected: `<div data-integrity="x" xcrossorigin="y"></div>`,
+		},
+		{
+			name:     "disable dynamic SRI",
 			input:    `b.integrity=b.sriHashes[c],`,
-			expected: ``,
+			expected: `b.integrityOff=b.sriHashes[c],`,
 		},
 		{
 			name:     "neutralize sriHashes object",
 			input:    `b.sriHashes={foo:"bar",baz:"qux"}`,
-			expected: `b.sriHashes={}`,
+			expected: `b.sriHashes=1?{}:{foo:"bar",baz:"qux"}`,
 		},
 	}
 
@@ -2867,7 +2879,7 @@ func TestRewriteScriptPreservesJSStringLiterals(t *testing.T) {
 			// Webpack dynamic SRI must still be neutralised in JS.
 			name:     "webpack dynamic SRI still neutralised",
 			input:    `b.integrity=b.sriHashes[c],b.sriHashes={x:"y"}`,
-			expected: `b.sriHashes={}`,
+			expected: `b.integrityOff=b.sriHashes[c],b.sriHashes=1?{}:{x:"y"}`,
 		},
 		{
 			// A regex literal that mentions import(...) must not be
@@ -2912,29 +2924,41 @@ func TestStripMetaCSP(t *testing.T) {
 		expected string
 	}{
 		{
-			name:     "strip meta CSP tag",
+			// The tag stays; http-equiv is renamed, so the browser does
+			// not apply the policy.
+			name:     "disable meta CSP tag",
 			input:    `<head><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'nonce-abc123'"><script src="/app.js"></script></head>`,
-			expected: `<head><script src="/app.js"></script></head>`,
+			expected: `<head><meta data-muximux-http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'nonce-abc123'"><script src="/app.js"></script></head>`,
 		},
 		{
-			name:     "strip meta CSP case-insensitive",
+			name:     "disable meta CSP case-insensitive",
 			input:    `<meta HTTP-EQUIV="content-security-policy" content="script-src 'self'">`,
-			expected: ``,
+			expected: `<meta data-muximux-HTTP-EQUIV="content-security-policy" content="script-src 'self'">`,
 		},
 		{
-			name:     "strip report-only variant",
+			name:     "disable report-only variant",
 			input:    `<meta http-equiv="Content-Security-Policy-Report-Only" content="default-src 'self'">`,
-			expected: ``,
+			expected: `<meta data-muximux-http-equiv="Content-Security-Policy-Report-Only" content="default-src 'self'">`,
 		},
 		{
 			name:     "self-closing meta",
 			input:    `<meta http-equiv="Content-Security-Policy" content="default-src 'self'" />`,
-			expected: ``,
+			expected: `<meta data-muximux-http-equiv="Content-Security-Policy" content="default-src 'self'" />`,
+		},
+		{
+			name:     "http-equiv after content",
+			input:    `<meta content="default-src 'self'" http-equiv="Content-Security-Policy">`,
+			expected: `<meta content="default-src 'self'" data-muximux-http-equiv="Content-Security-Policy">`,
 		},
 		{
 			name:     "leave other meta tags untouched",
 			input:    `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'"><meta name="viewport" content="width=device-width">`,
-			expected: `<meta charset="utf-8"><meta name="viewport" content="width=device-width">`,
+			expected: `<meta charset="utf-8"><meta data-muximux-http-equiv="Content-Security-Policy" content="default-src 'self'"><meta name="viewport" content="width=device-width">`,
+		},
+		{
+			name:     "another http-equiv is not touched",
+			input:    `<meta http-equiv="refresh" content="5">`,
+			expected: `<meta http-equiv="refresh" content="5">`,
 		},
 		{
 			name:     "no CSP meta present",
@@ -2981,7 +3005,7 @@ func TestStripEmbeddingHeaders(t *testing.T) {
 }
 
 func TestStripMetaCSPInRewriteResponseBody(t *testing.T) {
-	// Verify that meta CSP tags are stripped during full HTML body rewriting.
+	// Verify that meta CSP tags are disabled during full HTML body rewriting.
 	rewriter := newContentRewriter("/proxy/app", "", "")
 
 	body := `<html><head><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-abc123'"><script src="/app.js"></script></head></html>`
@@ -2999,8 +3023,9 @@ func TestStripMetaCSPInRewriteResponseBody(t *testing.T) {
 
 	rewritten, _ := io.ReadAll(resp.Body)
 	result := string(rewritten)
-	if strings.Contains(result, "Content-Security-Policy") {
-		t.Errorf("expected meta CSP tag to be stripped, got: %s", result)
+	if strings.Contains(result, ` http-equiv="Content-Security-Policy"`) ||
+		!strings.Contains(result, `data-muximux-http-equiv="Content-Security-Policy"`) {
+		t.Errorf("expected meta CSP tag to be disabled, got: %s", result)
 	}
 	if !strings.Contains(result, "/proxy/app/app.js") {
 		t.Errorf("expected script src to be rewritten, got: %s", result)
