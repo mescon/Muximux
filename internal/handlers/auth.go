@@ -377,10 +377,10 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Carry the user's group memberships on the session so gateway sites
-	// with an allowed_groups gate accept builtin users. The gateway
-	// forward-auth check (sessionInAllowedGroups) reads groups from
-	// session.Data, which the OIDC path populates too; without this a
-	// builtin member of an allowed group is denied at a require_auth gate.
+	// with an allowed_groups gate accept builtin users. Access checks
+	// read a builtin user's groups from the user store; the copy in
+	// session.Data is what a session-only user is resolved from, as on
+	// the OIDC path.
 	// The data goes in at creation so the session is never published
 	// half-built.
 	var data map[string]interface{}
@@ -403,6 +403,20 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusInternalServerError, LoginResponse{
 			Success: false,
 			Message: "Failed to create session",
+		})
+		return
+	}
+
+	// The user may have been deleted between the password check and
+	// here. DeleteUser revokes the sessions it finds, and this one was
+	// not there yet; it would then act with the role it copied until it
+	// expired. A delete after this lookup finds the session and ends it.
+	if h.userStore.GetByID(user.ID) == nil {
+		h.sessionStore.Delete(session.ID)
+		logging.From(r.Context()).Warn("Login refused: the user was deleted while it was in progress", "source", "audit", "user", req.Username)
+		sendJSON(w, http.StatusUnauthorized, LoginResponse{
+			Success: false,
+			Message: "Invalid username or password",
 		})
 		return
 	}

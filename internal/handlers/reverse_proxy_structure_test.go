@@ -338,6 +338,9 @@ func TestInterceptorOnlyAfterRealHead(t *testing.T) {
 		{"upper case", `<HTML><HEAD><TITLE>t</TITLE>`, `<HTML><HEAD>`},
 		{"script block first", `<script>var s="<head>";</script><head><title>t</title>`, `<script>var s="<head>";</script><head>`},
 		{"xml declaration", `<?xml version="1.0"?><html><head></head>`, `<?xml version="1.0"?><html><head>`},
+		{"metadata before the head tag", `<!doctype html><meta charset="utf-8"><link rel="icon" href="a>b"><title>a <head> b</title><style>p{}</style><head><script>fetch("/api")</script>`,
+			`<!doctype html><meta charset="utf-8"><link rel="icon" href="a>b"><title>a <head> b</title><style>p{}</style><head>`},
+		{"script with a comment marker only", "<script><!--\nvar a=1;\n//--></script><head><title>t</title>", "<script><!--\nvar a=1;\n//--></script><head>"},
 		// Text whose length changes in a Unicode lower-casing, before the
 		// head tag: the insert offset must still be in the original bytes.
 		{"U+023A in an html attribute", "<html title=\"\u023a\u023a\u023a\"><head><title>t</title>", "<html title=\"\u023a\u023a\u023a\"><head>"},
@@ -364,6 +367,11 @@ func TestInterceptorOnlyAfterRealHead(t *testing.T) {
 		{"header is not head", `<header></header>`},
 		{"unclosed comment", `<!-- <head>`},
 		{"unclosed script", `<script>var a="<head>"`},
+		// The first </script> does not end this script in a browser, so
+		// the <head> after it is inside a string.
+		{"script that may be double-escaped", `<script>var a="<!--<script></script><head>";</script><head></head>`},
+		{"unclosed title", `<title>a <head>`},
+		{"unclosed meta", `<meta charset="utf-8`},
 		{"unclosed head tag", `<head class="a`},
 		{"empty", ``},
 	}
@@ -392,7 +400,8 @@ func TestImportMapInserts(t *testing.T) {
 		{"a key that looks like a value", `{"imports":{"/k":"/v.js"}}`, `{"imports":{"/k":"/proxy/app/v.js"}}`},
 		{"not JSON", `{imports:{a:"/a.js"}}`, `{imports:{a:"/a.js"}}`},
 		{"imports is not an object", `{"imports":["/a.js"]}`, `{"imports":["/a.js"]}`},
-		{"a value is an object", `{"imports":{"a":{"b":"/b.js"}}}`, `{"imports":{"a":{"b":"/b.js"}}}`},
+		{"a value that is not a string is skipped", `{"imports":{"a":{"b":"/b.js"},"c":1,"d":["/d.js"],"e":"/e.js"},"scopes":{"/s/":{"f":true,"g":"/g.js"}}}`,
+			`{"imports":{"a":{"b":"/b.js"},"c":1,"d":["/d.js"],"e":"/proxy/app/e.js"},"scopes":{"/s/":{"f":true,"g":"/proxy/app/g.js"}}}`},
 		{"scopes is not an object of objects", `{"scopes":{"/s/":"/a.js"}}`, `{"scopes":{"/s/":"/a.js"}}`},
 		{"two documents", `{"imports":{"a":"/a.js"}} {"x":1}`, `{"imports":{"a":"/a.js"}} {"x":1}`},
 		{"not an object", `["/a.js"]`, `["/a.js"]`},

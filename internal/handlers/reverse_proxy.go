@@ -335,24 +335,24 @@ func (r *contentRewriter) specifierMapInserts(dec *json.Decoder, body []byte, in
 		if _, isKey := nextString(dec); !isKey {
 			return false
 		}
-		// The value starts at the first quote after the key: between
-		// them JSON allows only white space and the colon.
+		// Read the value whole, whatever it is, so the decoder stays in
+		// step. Only a string is an address; a browser ignores any other
+		// value and keeps the rest of the map, and so does this code.
 		before := int(dec.InputOffset())
-		tok, err := dec.Token()
-		if err != nil {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
 			return false
 		}
-		v, isString := tok.(string)
-		if !isString {
-			if tok == nil {
-				continue // null is a valid value: the specifier is blocked
-			}
-			return false
+		var v string
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &v) != nil {
+			continue
 		}
 		if !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
 			strings.HasPrefix(v, r.proxyPrefix+"/") || v == r.proxyPrefix {
 			continue
 		}
+		// The value starts at the first quote after the key: between
+		// them JSON allows only white space and the colon.
 		quote := bytes.IndexByte(body[before:int(dec.InputOffset())], '"')
 		if quote < 0 {
 			return false
@@ -1690,7 +1690,8 @@ func asciiLower(b []byte) []byte {
 //
 // It reads the document from its first byte and accepts only what may
 // come before <head>: white space, comments, the doctype, an XML
-// declaration, the <html> start tag and complete <script> blocks. It
+// declaration, the <html> start tag, <meta> and <link> tags, and complete
+// <script>, <style> and <title> elements. It
 // stops at anything else. A search for the text "<head" would also find
 // it inside an attribute value or in text, and a script inserted there
 // ends that attribute and turns the rest of it into markup.
@@ -1728,25 +1729,58 @@ func headInsertPos(lower []byte) int {
 				return -1
 			}
 			return i + end
-		case hasTagName(rest, "script"):
+		case hasTagName(rest, "meta"), hasTagName(rest, "link"):
+			// Metadata before the head tag. The parser has opened the
+			// head already; the page still means its own tag.
 			end := tagEnd(rest)
 			if end < 0 {
 				return -1
 			}
-			closing := bytes.Index(rest[end:], []byte("</script"))
-			if closing < 0 {
+			i += end
+		case hasTagName(rest, "script"), hasTagName(rest, "style"), hasTagName(rest, "title"):
+			end := rawTextBlockEnd(rest)
+			if end < 0 {
 				return -1
 			}
-			closeEnd := bytes.IndexByte(rest[end+closing:], '>')
-			if closeEnd < 0 {
-				return -1
-			}
-			i += end + closing + closeEnd + 1
+			i += end
 		default:
 			return -1
 		}
 	}
 	return -1
+}
+
+// rawTextBlockEnd returns the offset just after the end tag of the script,
+// style or title element at the start of b, or -1.
+//
+// A script that holds "<!--" and then "<script" may be in the state where
+// its first "</script>" does not end it. This code does not follow those
+// states; it gives up, and the page gets no interceptor.
+func rawTextBlockEnd(b []byte) int {
+	open := tagEnd(b)
+	if open < 0 {
+		return -1
+	}
+	name := b[1:]
+	for n, c := range name {
+		if c == '>' || c == '/' || isASCIISpace(c) {
+			name = name[:n]
+			break
+		}
+	}
+	closing := bytes.Index(b[open:], append([]byte("</"), name...))
+	if closing < 0 {
+		return -1
+	}
+	body := b[open : open+closing]
+	if comment := bytes.Index(body, []byte("<!--")); comment >= 0 && bytes.Contains(body[comment:], []byte("<script")) {
+		return -1
+	}
+	closeEnd := bytes.IndexByte(b[open+closing:], '>')
+	if closeEnd < 0 {
+		return -1
+	}
+	return open + closing + closeEnd + 1
 }
 
 // hasTagName reports whether b starts with the start tag <name: the name
