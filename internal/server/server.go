@@ -328,7 +328,7 @@ func New(cfg *config.Config, configPath string, dataDir string, version, commit,
 	// (running on the operator's perimeter) sets on its forward_auth
 	// calls; a direct browser hit to /api/auth/forward gets 400.
 	dashboardURL := computeDashboardURL(cfg)
-	gatewayAuthHandler := handlers.NewGatewayAuthHandler(sessionStore, cfg, &s.configMu, dashboardURL)
+	gatewayAuthHandler := handlers.NewGatewayAuthHandler(sessionStore, authMiddleware.UserForSession, cfg, &s.configMu, dashboardURL)
 	mux.HandleFunc("/api/auth/forward", gatewayAuthHandler.Forward)
 
 	// Auth-protected endpoints

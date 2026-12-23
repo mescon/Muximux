@@ -318,6 +318,16 @@ func (m *Middleware) userForSession(session *Session) *User {
 	return userFromSession(session)
 }
 
+// UserForSession returns the user a session acts as, with the role and
+// groups the user has now. The gateway gate uses it so that a demoted
+// user loses access at once and not when the session expires.
+func (m *Middleware) UserForSession(session *Session) *User {
+	if session == nil {
+		return nil
+	}
+	return m.userForSession(session)
+}
+
 // UserForSessionID returns the user a live session acts as, or nil when
 // the session does not exist or has expired. The WebSocket hub uses it
 // to re-derive a socket's role at registration.

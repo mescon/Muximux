@@ -69,9 +69,10 @@ type User struct {
 	// this in config.yaml or the Settings UI. For OIDC users this is
 	// populated from the configured groups_claim each login. For
 	// forward-auth users it is populated from the Remote-Groups header
-	// each request. The list is the source of truth at the time of
-	// session creation; it does not auto-refresh until the user logs
-	// in again.
+	// each request. Access checks read a built-in user's groups from
+	// the user store on each request, so a change applies at once. An
+	// OIDC user's groups stay as they were at sign-in until the next
+	// sign-in or provider recheck.
 	Groups []string
 }
 

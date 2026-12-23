@@ -151,7 +151,7 @@ func TestLogin_PopulatesSessionGroups(t *testing.T) {
 	}
 
 	// The gateway group gate must now accept this session.
-	if !sessionInAllowedGroups(sess, []string{"admins"}) {
+	if !inAllowedGroups(groups, []string{"admins"}) {
 		t.Error("expected group-gated site to accept a builtin member of the group")
 	}
 }

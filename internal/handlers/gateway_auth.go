@@ -23,8 +23,12 @@ import (
 // reading the response shape.
 type GatewayAuthHandler struct {
 	sessionStore *auth.SessionStore
-	cfg          *config.Config
-	configMu     *sync.RWMutex
+	// resolveUser returns the user a session acts as now. Role and
+	// groups come from it, never from the copy the session took at
+	// sign-in: a demoted user must lose access at once.
+	resolveUser func(*auth.Session) *auth.User
+	cfg         *config.Config
+	configMu    *sync.RWMutex
 	// dashboardURL is the absolute URL the operator's browser uses
 	// to reach the Muximux dashboard, used as the destination for
 	// the login redirect when an anonymous client hits a gated
@@ -40,9 +44,13 @@ type GatewayAuthHandler struct {
 // operator has not configured server.tls.domain; the handler will
 // build a relative redirect that works inside a browser visiting the
 // gated subdomain (the browser fills in the host).
-func NewGatewayAuthHandler(sessionStore *auth.SessionStore, cfg *config.Config, configMu *sync.RWMutex, dashboardURL string) *GatewayAuthHandler {
+//
+// resolveUser maps a session to its current user (in the server:
+// auth.Middleware.UserForSession). A session it cannot resolve is denied.
+func NewGatewayAuthHandler(sessionStore *auth.SessionStore, resolveUser func(*auth.Session) *auth.User, cfg *config.Config, configMu *sync.RWMutex, dashboardURL string) *GatewayAuthHandler {
 	return &GatewayAuthHandler{
 		sessionStore: sessionStore,
+		resolveUser:  resolveUser,
 		cfg:          cfg,
 		configMu:     configMu,
 		dashboardURL: strings.TrimRight(dashboardURL, "/"),
@@ -138,24 +146,37 @@ func (h *GatewayAuthHandler) Forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The decision uses the user as it is now, like every dashboard
+	// path. A session that resolves to no user is refused.
+	var user *auth.User
+	if h.resolveUser != nil {
+		user = h.resolveUser(session)
+	}
+	if user == nil {
+		h.serveForbidden(w, session.Username, site.Domain, "user_unresolved")
+		logging.Audit("forward-auth denied",
+			"host", hostOnly, "user", session.Username, "result", "user_unresolved")
+		return
+	}
+
 	// Permission check: same rules as the dashboard App access
 	// gate so operators only learn one mental model.
-	if denial := h.checkPermissions(session, site); denial != "" {
-		h.serveForbidden(w, session.Username, site.Domain, denial)
+	if denial := h.checkPermissions(user, site); denial != "" {
+		h.serveForbidden(w, user.Username, site.Domain, denial)
 		logging.Audit("forward-auth denied",
-			"host", hostOnly, "user", session.Username,
-			"role", session.Role, "result", denial)
+			"host", hostOnly, "user", user.Username,
+			"role", user.Role, "result", denial)
 		return
 	}
 
 	// Allowed. Stamp the user identity headers so backends that
 	// honour them can correlate; backends that don't care will
 	// ignore them.
-	w.Header().Set("X-Muximux-User", session.Username)
-	w.Header().Set("X-Muximux-Role", session.Role)
+	w.Header().Set("X-Muximux-User", user.Username)
+	w.Header().Set("X-Muximux-Role", user.Role)
 	w.WriteHeader(http.StatusOK)
 	logging.Audit("forward-auth allowed",
-		"host", hostOnly, "user", session.Username, "role", session.Role)
+		"host", hostOnly, "user", user.Username, "role", user.Role)
 }
 
 // findGatewaySite locates the GatewaySite for a host (case-
@@ -170,41 +191,28 @@ func (h *GatewayAuthHandler) findGatewaySite(host string) *config.GatewaySite {
 	return nil
 }
 
-// checkPermissions returns "" when the session is allowed to access
+// checkPermissions returns "" when the user is allowed to access
 // site, or a short label describing the denial reason (used as the
 // audit-log result tag). Mirrors the App access gate exactly so the
 // behaviour is shared between dashboard-embedded apps and gate-
 // protected sites.
-func (h *GatewayAuthHandler) checkPermissions(session *auth.Session, site *config.GatewaySite) string {
+func (h *GatewayAuthHandler) checkPermissions(user *auth.User, site *config.GatewaySite) string {
 	// Admins bypass the role + group checks.
-	if session.Role == auth.RoleAdmin {
+	if user.Role == auth.RoleAdmin {
 		return ""
 	}
-	if site.MinRole != "" && !auth.HasMinRole(session.Role, site.MinRole) {
+	if site.MinRole != "" && !auth.HasMinRole(user.Role, site.MinRole) {
 		return "role_insufficient"
 	}
-	if len(site.AllowedGroups) > 0 && !sessionInAllowedGroups(session, site.AllowedGroups) {
+	if len(site.AllowedGroups) > 0 && !inAllowedGroups(user.Groups, site.AllowedGroups) {
 		return "group_mismatch"
 	}
 	return ""
 }
 
-// sessionInAllowedGroups checks the session's groups (case-
-// insensitive) against the site's allow-list. Pulled out so a
-// future change to where group state is stored (Session.Data
-// vs a dedicated field) is a single-place edit.
-func sessionInAllowedGroups(session *auth.Session, allowed []string) bool {
-	if session.Data == nil {
-		return false
-	}
-	raw, ok := session.Data["groups"]
-	if !ok {
-		return false
-	}
-	userGroups, ok := raw.([]string)
-	if !ok {
-		return false
-	}
+// inAllowedGroups reports whether any of the user's groups is in the
+// site's allow-list (case-insensitive).
+func inAllowedGroups(userGroups, allowed []string) bool {
 	for _, want := range allowed {
 		for _, have := range userGroups {
 			if strings.EqualFold(have, want) {

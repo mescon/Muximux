@@ -27,10 +27,27 @@ import (
 
 // Pre-compiled regex patterns for response content rewriting.
 // These are compiled once at package init, not per-request.
+//
+// The rewriter works on plain text. It cannot know whether a match is
+// markup, script, or text that a user of the proxied app wrote and the
+// app escaped. So every rewrite obeys one rule: it only INSERTS text made
+// of letters, digits and "/-_?{}:" (the proxy prefix, "data-muximux-",
+// "Off", "1?{}:"), or replaces the target host or path with the proxy
+// prefix. It never removes or changes a quotation mark, an angle bracket,
+// a backslash or white space, and it never inserts right after "<". With
+// that rule a rewrite can change what a URL or an attribute is called,
+// but not where a string, an attribute or a tag ends
+// (GHSA-65r7-gcq8-2fqw). Keep to it when adding a pattern;
+// TestRewriterKeepsDocumentStructure checks it.
 var (
-	integrityPattern    = regexp.MustCompile(`\s*(integrity|crossorigin)\s*=\s*["'][^"']*["']`)
-	dynamicSriPattern   = regexp.MustCompile(`\w+\.integrity\s*=\s*\w+\.sriHashes\[[^\]]+\],?`)
-	sriHashesPattern    = regexp.MustCompile(`(\w+\.sriHashes)\s*=\s*\{[^}]+\}`)
+	// integrity/crossorigin attributes are renamed, not removed: group 1
+	// is the white space or quote before the name, group 2 the name up
+	// to the opening quote of its value.
+	integrityPattern = regexp.MustCompile(`([\s"'])((?:integrity|crossorigin)\s*=\s*["'])`)
+	// `x.integrity = y.sriHashes[` : the property is renamed.
+	dynamicSriPattern = regexp.MustCompile(`(\w\.integrity)(\s*=\s*\w+\.sriHashes\[)`)
+	// `x.sriHashes = {` : an empty table is put in front of the real one.
+	sriHashesPattern    = regexp.MustCompile(`(\w\.sriHashes\s*=\s*)(\{)`)
 	srcsetPattern       = regexp.MustCompile(`(srcset\s*=\s*["'])([^"']+)(["'])`)
 	rootPathAttrPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9-]*\s*=\s*["'])/([a-zA-Z0-9_][^"']*)`)
 	// rawTextBlockPattern matches an inline <script>/<style> block as
@@ -41,7 +58,9 @@ var (
 	rawTextBlockPattern = regexp.MustCompile(`(?is)(<(?:script|style)\b[^>]*>)(.*?)(</(?:script|style)>)`)
 	rootPathUrlPattern  = regexp.MustCompile(`(url\s*\(\s*["']?)/([a-zA-Z0-9_-][^"')]*["']?\s*\))`)
 	baseHrefPattern     = regexp.MustCompile(`(<base[^>]*href\s*=\s*["'])([^"']*)(["'])`)
-	urlBaseEmptyPattern = regexp.MustCompile(`("?)(urlBase|basePath|baseUrl|baseHref)("?)\s*([:=])\s*(['"])(['"])`)
+	// An empty base path: the name, ":" or "=", and a pair of equal quotes
+	// with nothing between them. The prefix goes between the quotes.
+	urlBaseEmptyPattern = regexp.MustCompile(`"?(?:urlBase|basePath|baseUrl|baseHref)"?\s*[:=]\s*(?:""|'')`)
 	imageSetPattern     = regexp.MustCompile(`(image-set\s*\()([^)]+)(\))`)
 	imageSetPathPattern = regexp.MustCompile(`(["'])/([a-zA-Z0-9_-][^"']*)(["'])`)
 	cssImportPattern    = regexp.MustCompile(`(@import\s+["'])(/[^"']+)(["'])`)
@@ -50,8 +69,9 @@ var (
 	// Meta refresh: <meta http-equiv="refresh" content="5;url=/path">
 	metaRefreshPattern = regexp.MustCompile(`(?i)(content\s*=\s*["'][^"']*;\s*url\s*=\s*['"]?)(/[^"'\s>]+)`)
 	// Meta CSP: <meta http-equiv="Content-Security-Policy" content="...">
-	// Stripped so the injected interceptor script is not blocked by nonce requirements.
-	metaCSPPattern = regexp.MustCompile(`(?i)<meta\s[^>]*http-equiv\s*=\s*["']Content-Security-Policy(?:-Report-Only)?["'][^>]*/?\s*>`)
+	// Disabled so the injected interceptor script is not blocked by nonce
+	// requirements. The http-equiv attribute (group 2) is renamed.
+	metaCSPPattern = regexp.MustCompile(`(?i)(<meta\s[^>]*?)(http-equiv\s*=\s*["']Content-Security-Policy(?:-Report-Only)?["'])`)
 
 	// ES module import/export patterns for rewriting module specifiers.
 	// Dynamic import(): import('/path') — browser module loader, not interceptable by fetch patches.
@@ -138,11 +158,9 @@ type contentRewriter struct {
 	targetHostB  []byte
 
 	// Pre-built replacement templates for non-callback regex operations
-	sriHashRepl []byte // "${1}={}"
-	urlBaseRepl []byte // ${1}${2}${3}${4} "proxyPrefix"
-	attrRepl    []byte // "${1}" + proxyPrefix + "${2}"
-	urlRepl     []byte // "${1}" + proxyPrefix + "${2}"
-	jsRepl      []byte // "${1}" + proxyPrefix + "${2}${3}"
+	attrRepl []byte // "${1}" + proxyPrefix + "${2}"
+	urlRepl  []byte // "${1}" + proxyPrefix + "${2}"
+	jsRepl   []byte // "${1}" + proxyPrefix + "${2}${3}"
 
 	// Pre-compiled patterns that depend on targetHost/targetPath
 	hostPattern *regexp.Regexp // nil when targetHost is empty
@@ -158,8 +176,6 @@ func newContentRewriter(proxyPrefix, targetPath, targetHost string) *contentRewr
 		targetHost:   targetHost,
 		proxyPrefixB: []byte(proxyPrefix),
 		targetHostB:  []byte(targetHost),
-		sriHashRepl:  []byte("${1}={}"),
-		urlBaseRepl:  []byte(`${1}${2}${3}${4} "` + proxyPrefix + `"`),
 	}
 	rw.targetPathB = []byte(rw.targetPath)
 
@@ -227,74 +243,143 @@ var importMapPattern = regexp.MustCompile(`(?is)(<script[^>]*\btype\s*=\s*["']im
 // request to the dashboard's own origin and the app never starts. Relative
 // and bare specifiers are left alone; a map that does not parse is returned
 // untouched rather than risk corrupting it.
+//
+// The JSON is not encoded again: the prefix is inserted after the opening
+// quote of each value, and every other byte of the map stays as it was.
 func (r *contentRewriter) rewriteImportMap(content []byte) []byte {
 	if !bytes.Contains(bytes.ToLower(content), []byte("importmap")) {
 		return content
 	}
 	return importMapPattern.ReplaceAllFunc(content, func(match []byte) []byte {
-		sub := importMapPattern.FindSubmatch(match)
-		if sub == nil {
+		loc := importMapPattern.FindSubmatchIndex(match)
+		if loc == nil {
 			return match
 		}
-		var m map[string]json.RawMessage
-		if err := json.Unmarshal(bytes.TrimSpace(sub[2]), &m); err != nil {
+		bodyStart, bodyEnd := loc[4], loc[5]
+		inserts, ok := r.importMapInserts(match[bodyStart:bodyEnd])
+		if !ok || len(inserts) == 0 {
 			return match
 		}
-		changed := false
-		if raw, ok := m["imports"]; ok {
-			if out, c := r.rewriteImportMapEntries(raw); c {
-				m["imports"], changed = out, true
-			}
+		out := make([]byte, 0, len(match)+len(inserts)*len(r.proxyPrefixB))
+		last := 0
+		for _, pos := range inserts {
+			out = append(out, match[last:bodyStart+pos]...)
+			out = append(out, r.proxyPrefixB...)
+			last = bodyStart + pos
 		}
-		if raw, ok := m["scopes"]; ok {
-			var scopes map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &scopes); err == nil {
-				scopeChanged := false
-				for k, v := range scopes {
-					if out, c := r.rewriteImportMapEntries(v); c {
-						scopes[k], scopeChanged = out, true
-					}
-				}
-				if scopeChanged {
-					if enc, err := json.Marshal(scopes); err == nil {
-						m["scopes"], changed = enc, true
-					}
-				}
-			}
-		}
-		if !changed {
-			return match
-		}
-		enc, err := json.Marshal(m)
-		if err != nil {
-			return match
-		}
-		return bytes.Join([][]byte{sub[1], enc, sub[3]}, nil)
+		return append(out, match[last:]...)
 	})
 }
 
-// rewriteImportMapEntries prefixes the root-relative values of one
-// specifier map. It reports whether anything changed.
-func (r *contentRewriter) rewriteImportMapEntries(raw json.RawMessage) (json.RawMessage, bool) {
-	var entries map[string]string
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return raw, false
+// importMapInserts returns, in ascending order, the offsets in an import
+// map's JSON where the proxy prefix belongs: just after the opening quote
+// of each root-relative value of "imports" and of each scope in "scopes".
+// ok is false when the JSON is not an import map this code understands;
+// the caller then leaves it alone.
+func (r *contentRewriter) importMapInserts(body []byte) (inserts []int, ok bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if !expectDelim(dec, '{') {
+		return nil, false
 	}
-	changed := false
-	for k, v := range entries {
-		if strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "//") && !strings.HasPrefix(v, r.proxyPrefix+"/") && v != r.proxyPrefix {
-			entries[k] = r.proxyPrefix + v
-			changed = true
+	for dec.More() {
+		key, isKey := nextString(dec)
+		if !isKey {
+			return nil, false
+		}
+		switch key {
+		case "imports":
+			if !r.specifierMapInserts(dec, body, &inserts) {
+				return nil, false
+			}
+		case "scopes":
+			if !expectDelim(dec, '{') {
+				return nil, false
+			}
+			for dec.More() {
+				if _, isKey := nextString(dec); !isKey {
+					return nil, false
+				}
+				if !r.specifierMapInserts(dec, body, &inserts) {
+					return nil, false
+				}
+			}
+			if !expectDelim(dec, '}') {
+				return nil, false
+			}
+		default:
+			// "integrity" and anything a later spec adds: skip the value.
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil, false
+			}
 		}
 	}
-	if !changed {
-		return raw, false
+	if !expectDelim(dec, '}') {
+		return nil, false
 	}
-	enc, err := json.Marshal(entries)
+	// Anything after the map means this is not one JSON document.
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return inserts, true
+}
+
+// specifierMapInserts reads one {"specifier": "url", ...} object from dec
+// and appends the insert offset of each root-relative URL. It reports false
+// when the object is not a specifier map.
+func (r *contentRewriter) specifierMapInserts(dec *json.Decoder, body []byte, inserts *[]int) bool {
+	if !expectDelim(dec, '{') {
+		return false
+	}
+	for dec.More() {
+		if _, isKey := nextString(dec); !isKey {
+			return false
+		}
+		// Read the value whole, whatever it is, so the decoder stays in
+		// step. Only a string is an address; a browser ignores any other
+		// value and keeps the rest of the map, and so does this code.
+		before := int(dec.InputOffset())
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return false
+		}
+		var v string
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &v) != nil {
+			continue
+		}
+		if !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") ||
+			strings.HasPrefix(v, r.proxyPrefix+"/") || v == r.proxyPrefix {
+			continue
+		}
+		// The value starts at the first quote after the key: between
+		// them JSON allows only white space and the colon.
+		quote := bytes.IndexByte(body[before:int(dec.InputOffset())], '"')
+		if quote < 0 {
+			return false
+		}
+		*inserts = append(*inserts, before+quote+1)
+	}
+	return expectDelim(dec, '}')
+}
+
+// expectDelim reads the next JSON token and reports whether it is delim.
+func expectDelim(dec *json.Decoder, delim json.Delim) bool {
+	tok, err := dec.Token()
 	if err != nil {
-		return raw, false
+		return false
 	}
-	return enc, true
+	d, ok := tok.(json.Delim)
+	return ok && d == delim
+}
+
+// nextString reads the next JSON token and returns it when it is a string.
+func nextString(dec *json.Decoder) (string, bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return "", false
+	}
+	v, ok := tok.(string)
+	return v, ok
 }
 
 // rewriteScript performs URL rewriting for JavaScript/JSON content.
@@ -313,13 +398,21 @@ func (r *contentRewriter) rewriteScript(content []byte) []byte {
 	return content
 }
 
-// stripIntegrity removes HTML integrity/crossorigin attributes (we modify
+// Replacement templates for the patterns that rename instead of remove.
+var (
+	renameAttrRepl   = []byte("${1}data-muximux-${2}")
+	dynamicSriRepl   = []byte("${1}Off${2}")
+	sriHashesOffRepl = []byte("${1}1?{}:${2}")
+)
+
+// stripIntegrity disables HTML integrity/crossorigin attributes (we modify
 // content, which breaks SRI hashes) and neutralises dynamic SRI in webpack
-// loaders. HTML only -- the attribute pattern is unanchored and false-matches
-// these words inside minified JS string literals, so the JS path uses
-// stripDynamicSRI instead.
+// loaders. An attribute is renamed to data-muximux-<name>, which the
+// browser ignores; nothing is removed. HTML only -- the attribute pattern
+// false-matches these words inside minified JS string literals, so the JS
+// path uses stripDynamicSRI instead.
 func (r *contentRewriter) stripIntegrity(result []byte) []byte {
-	result = integrityPattern.ReplaceAll(result, nil)
+	result = integrityPattern.ReplaceAll(result, renameAttrRepl)
 	return r.stripDynamicSRI(result)
 }
 
@@ -329,18 +422,23 @@ func (r *contentRewriter) stripIntegrity(result []byte) []byte {
 // HTML construct; in JavaScript those words only appear inside string literals
 // (e.g. Bazarr builds the CSS selector `'[crossorigin="' + a + '"]'`), where
 // stripping them corrupts the script. Safe for JS and JSON. (#371)
+//
+// Both are done by insertion: the assignment becomes
+// `x.integrityOff = y.sriHashes[z]` (a property nothing reads), and the
+// table becomes `x.sriHashes = 1?{}:{...}` (an empty table).
 func (r *contentRewriter) stripDynamicSRI(result []byte) []byte {
-	result = dynamicSriPattern.ReplaceAll(result, nil)
-	result = sriHashesPattern.ReplaceAll(result, r.sriHashRepl)
+	result = dynamicSriPattern.ReplaceAll(result, dynamicSriRepl)
+	result = sriHashesPattern.ReplaceAll(result, sriHashesOffRepl)
 	return result
 }
 
-// stripMetaCSP removes <meta http-equiv="Content-Security-Policy" ...> tags.
+// stripMetaCSP disables <meta http-equiv="Content-Security-Policy" ...> tags
+// by renaming http-equiv to data-muximux-http-equiv.
 // The proxy already strips the CSP response header (to allow iframe embedding),
 // but some apps (Nuxt/Mealie) embed CSP in a meta tag with a nonce. This blocks
 // the injected interceptor script, so we strip these meta tags too.
 func (r *contentRewriter) stripMetaCSP(result []byte) []byte {
-	return metaCSPPattern.ReplaceAll(result, nil)
+	return metaCSPPattern.ReplaceAll(result, renameAttrRepl)
 }
 
 // rewriteAbsoluteURLs rewrites absolute URLs containing the target host.
@@ -386,38 +484,41 @@ func (r *contentRewriter) rewriteTargetPaths(result []byte) []byte {
 // srcset="/sm.jpg 1x, /lg.jpg 2x" -> srcset="/proxy/app/sm.jpg 1x, /proxy/app/lg.jpg 2x"
 func (r *contentRewriter) rewriteSrcset(result []byte) []byte {
 	return srcsetPattern.ReplaceAllFunc(result, func(match []byte) []byte {
-		quoteStart := bytes.IndexAny(match, `"'`)
-		if quoteStart == -1 {
+		loc := srcsetPattern.FindSubmatchIndex(match)
+		if loc == nil {
 			return match
 		}
-		quoteChar := match[quoteStart]
-		quoteEnd := bytes.LastIndex(match, []byte{quoteChar})
-		if quoteEnd <= quoteStart {
-			return match
-		}
-
-		srcsetValue := match[quoteStart+1 : quoteEnd]
-		parts := bytes.Split(srcsetValue, []byte(","))
-		for i, part := range parts {
-			trimmed := bytes.TrimSpace(part)
-			if len(trimmed) > 0 && trimmed[0] == '/' && !bytes.HasPrefix(trimmed, proxyPathPrefixB) {
-				var leading []byte
-				if len(part) > 0 && part[0] == ' ' {
-					leading = []byte(" ")
-				}
-				out := make([]byte, 0, len(leading)+len(r.proxyPrefixB)+len(trimmed))
-				out = append(out, leading...)
-				out = append(out, r.proxyPrefixB...)
-				out = append(out, trimmed...)
-				parts[i] = out
+		// Walk the comma-separated candidates of the value (group 2) and
+		// put the prefix in front of each one that starts with "/". White
+		// space stays exactly as it is.
+		valStart, valEnd := loc[4], loc[5]
+		out := make([]byte, 0, len(match)+len(r.proxyPrefixB)*2)
+		last := 0
+		for partStart := valStart; partStart < valEnd; {
+			partEnd := partStart
+			for partEnd < valEnd && match[partEnd] != ',' {
+				partEnd++
 			}
+			first := partStart
+			for first < partEnd && isASCIISpace(match[first]) {
+				first++
+			}
+			if first < partEnd && match[first] == '/' && !bytes.HasPrefix(match[first:partEnd], proxyPathPrefixB) {
+				out = append(out, match[last:first]...)
+				out = append(out, r.proxyPrefixB...)
+				last = first
+			}
+			partStart = partEnd + 1
 		}
-		out := make([]byte, 0, len(match)+len(r.proxyPrefixB)*len(parts))
-		out = append(out, match[:quoteStart+1]...)
-		out = append(out, bytes.Join(parts, []byte(","))...)
-		out = append(out, match[quoteEnd:]...)
-		return out
+		if last == 0 {
+			return match
+		}
+		return append(out, match[last:]...)
 	})
+}
+
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
 }
 
 // rewriteRootPaths rewrites root-relative paths (/) that don't start with /proxy/,
@@ -497,23 +598,13 @@ func (r *contentRewriter) rewriteRootPathURLFunc(result []byte) []byte {
 // rewriteBaseHref rewrites <base href="..."> tags to use the proxy prefix.
 func (r *contentRewriter) rewriteBaseHref(result []byte) []byte {
 	return baseHrefPattern.ReplaceAllFunc(result, func(match []byte) []byte {
-		startQuote := bytes.Index(match, []byte(`href`))
-		if startQuote == -1 {
+		loc := baseHrefPattern.FindSubmatchIndex(match)
+		if loc == nil {
 			return match
 		}
-		quoteStart := bytes.IndexAny(match[startQuote:], `"'`)
-		if quoteStart == -1 {
-			return match
-		}
-		quoteStart += startQuote
-		quoteChar := match[quoteStart]
-		quoteEnd := bytes.IndexByte(match[quoteStart+1:], quoteChar)
-		if quoteEnd == -1 {
-			return match
-		}
-		quoteEnd += quoteStart + 1
-
-		href := match[quoteStart+1 : quoteEnd]
+		// Group 2 is the href value; the pattern keeps quotes out of it.
+		hrefStart, hrefEnd := loc[4], loc[5]
+		href := match[hrefStart:hrefEnd]
 
 		var newHref []byte
 		switch {
@@ -530,10 +621,10 @@ func (r *contentRewriter) rewriteBaseHref(result []byte) []byte {
 			return match
 		}
 
-		out := make([]byte, 0, quoteStart+1+len(newHref)+len(match)-quoteEnd)
-		out = append(out, match[:quoteStart+1]...)
+		out := make([]byte, 0, len(match)+len(newHref))
+		out = append(out, match[:hrefStart]...)
 		out = append(out, newHref...)
-		out = append(out, match[quoteEnd:]...)
+		out = append(out, match[hrefEnd:]...)
 		return out
 	})
 }
@@ -547,7 +638,7 @@ func (r *contentRewriter) rewriteBaseHref(result []byte) []byte {
 // avoiding a per-match bytes.Index full-body scan that turned the
 // rewrite O(n*m) on bundles with many matches.
 func (r *contentRewriter) rewriteURLBase(result []byte) []byte {
-	indices := urlBaseEmptyPattern.FindAllSubmatchIndex(result, -1)
+	indices := urlBaseEmptyPattern.FindAllIndex(result, -1)
 	if len(indices) == 0 {
 		return result
 	}
@@ -567,12 +658,11 @@ func (r *contentRewriter) rewriteURLBase(result []byte) []byte {
 				continue
 			}
 		}
-		out = append(out, result[lastEnd:start]...)
-		// ReplaceAll on the match slice expands $1..$6 against the
-		// regex's submatches in that slice. Cheaper than rebuilding
-		// the replacement by hand since the pattern is fixed.
-		out = append(out, urlBaseEmptyPattern.ReplaceAll(result[start:end], r.urlBaseRepl)...)
-		lastEnd = end
+		// The match ends with a pair of quotes; the prefix goes
+		// between them. Nothing else changes.
+		out = append(out, result[lastEnd:end-1]...)
+		out = append(out, r.proxyPrefixB...)
+		lastEnd = end - 1
 	}
 	out = append(out, result[lastEnd:]...)
 	return out
@@ -585,15 +675,8 @@ func (r *contentRewriter) rewriteImageSet(result []byte) []byte {
 			if bytes.Contains(inner, proxyPathPrefixB) {
 				return inner
 			}
-			q := inner[0]
-			// q + proxyPrefix + "/" + inner[2:len-1] + q
-			out := make([]byte, 0, 2+len(r.proxyPrefixB)+1+len(inner)-3)
-			out = append(out, q)
-			out = append(out, r.proxyPrefixB...)
-			out = append(out, '/')
-			out = append(out, inner[2:len(inner)-1]...)
-			out = append(out, q)
-			return out
+			// After the opening quote, before the "/".
+			return spliceAt(inner, 1, r.proxyPrefixB)
 		})
 	})
 }
@@ -604,86 +687,44 @@ func (r *contentRewriter) rewriteImageSet(result []byte) []byte {
 // cannot be intercepted by the runtime script. Without this rewrite, code-split
 // chunks (e.g. Nuxt lazy routes) would be fetched from the wrong origin.
 func (r *contentRewriter) rewriteModuleImports(content []byte) []byte {
-	dqSlash := []byte(`"/`)
-	sqSlash := []byte(`'/`)
+	// Static: import { x } from '/path', export * from '/path'
+	content = r.prefixPathGroup(content, esStaticImportPattern)
+	// Side-effect: import '/polyfill.js'
+	content = r.prefixPathGroup(content, esSideEffectPattern)
+	// Dynamic: import('/chunk.js')
+	content = r.prefixPathGroup(content, esDynImportPattern)
+	return content
+}
 
-	rewriteImportPath := func(match []byte) []byte {
+// prefixPathGroup puts the proxy prefix in front of capture group 2 of
+// every match of re. Each pattern used with it holds its root-relative
+// path in that group. The position comes from the pattern, never from a
+// search for "/" or a quote inside the match, which can find an earlier
+// one. A match that already holds a proxy path is left alone.
+func (r *contentRewriter) prefixPathGroup(content []byte, re *regexp.Regexp) []byte {
+	return re.ReplaceAllFunc(content, func(match []byte) []byte {
 		if bytes.Contains(match, proxyPathPrefixB) {
 			return match
 		}
-		// Find the quoted root-relative path ("/ or '/) and splice in the proxy prefix
-		idx := bytes.LastIndex(match, dqSlash)
-		if idx == -1 {
-			idx = bytes.LastIndex(match, sqSlash)
-		}
-		if idx == -1 {
+		loc := re.FindSubmatchIndex(match)
+		if len(loc) < 6 || loc[4] < 0 {
 			return match
 		}
-		return spliceAt(match, idx+1, r.proxyPrefixB)
-	}
-
-	// Static: import { x } from '/path', export * from '/path'
-	content = esStaticImportPattern.ReplaceAllFunc(content, rewriteImportPath)
-	// Side-effect: import '/polyfill.js'
-	content = esSideEffectPattern.ReplaceAllFunc(content, rewriteImportPath)
-	// Dynamic: import('/chunk.js')
-	content = esDynImportPattern.ReplaceAllFunc(content, rewriteImportPath)
-	return content
+		return spliceAt(match, loc[4], r.proxyPrefixB)
+	})
 }
 
 // rewriteCSSImports rewrites CSS @import statements, both direct and url() forms.
 func (r *contentRewriter) rewriteCSSImports(result []byte) []byte {
-	dqSlash := []byte(`"/`)
-	sqSlash := []byte(`'/`)
-	parenSlash := []byte(`(/`)
-
 	// @import "/styles.css" or @import '/styles.css'
-	result = cssImportPattern.ReplaceAllFunc(result, func(match []byte) []byte {
-		if bytes.Contains(match, proxyPathPrefixB) {
-			return match
-		}
-		idx := bytes.Index(match, dqSlash)
-		if idx == -1 {
-			idx = bytes.Index(match, sqSlash)
-		}
-		if idx == -1 {
-			return match
-		}
-		return spliceAt(match, idx+1, r.proxyPrefixB)
-	})
-
+	result = r.prefixPathGroup(result, cssImportPattern)
 	// @import url("/styles.css") or @import url('/styles.css')
-	result = cssImportUrlPattern.ReplaceAllFunc(result, func(match []byte) []byte {
-		if bytes.Contains(match, proxyPathPrefixB) {
-			return match
-		}
-		idx := bytes.Index(match, parenSlash)
-		if idx == -1 {
-			return match
-		}
-		return spliceAt(match, idx+1, r.proxyPrefixB)
-	})
-
-	return result
+	return r.prefixPathGroup(result, cssImportUrlPattern)
 }
 
 // rewriteSVGHrefs rewrites SVG use/image href and xlink:href attributes.
 func (r *contentRewriter) rewriteSVGHrefs(result []byte) []byte {
-	dqSlash := []byte(`"/`)
-	sqSlash := []byte(`'/`)
-	return svgHrefPattern.ReplaceAllFunc(result, func(match []byte) []byte {
-		if bytes.Contains(match, proxyPathPrefixB) {
-			return match
-		}
-		idx := bytes.Index(match, dqSlash)
-		if idx == -1 {
-			idx = bytes.Index(match, sqSlash)
-		}
-		if idx == -1 {
-			return match
-		}
-		return spliceAt(match, idx+1, r.proxyPrefixB)
-	})
+	return r.prefixPathGroup(result, svgHrefPattern)
 }
 
 // rewriteMetaRefresh rewrites URLs in <meta http-equiv="refresh" content="5;url=/path">.
@@ -691,21 +732,7 @@ func (r *contentRewriter) rewriteSVGHrefs(result []byte) []byte {
 // catches the equivalent <meta> tag in HTML where the URL is embedded in the content
 // attribute value after ";url=".
 func (r *contentRewriter) rewriteMetaRefresh(result []byte) []byte {
-	return metaRefreshPattern.ReplaceAllFunc(result, func(match []byte) []byte {
-		if bytes.Contains(match, proxyPathPrefixB) {
-			return match
-		}
-		lowerMatch := bytes.ToLower(match)
-		urlIdx := bytes.Index(lowerMatch, []byte("url"))
-		if urlIdx == -1 {
-			return match
-		}
-		slashIdx := bytes.IndexByte(match[urlIdx:], '/')
-		if slashIdx == -1 {
-			return match
-		}
-		return spliceAt(match, urlIdx+slashIdx, r.proxyPrefixB)
-	})
+	return r.prefixPathGroup(result, metaRefreshPattern)
 }
 
 // rewriteCookie rewrites Set-Cookie attributes for proxy compatibility:
@@ -1608,72 +1635,196 @@ func (r *contentRewriter) interceptorScript() []byte {
 // at the document's own directory so relative assets on non-root pages resolve
 // correctly even after the interceptor strips the proxy prefix from the URL.
 func (r *contentRewriter) injectInterceptor(content []byte, docPath string) []byte {
-	// Lowercasing the whole body just to find <head> is a body-sized
-	// allocation per proxied HTML response. <head> always lives at
-	// the top of valid HTML (and the spec requires <base> to live
-	// inside <head> too), so a 4KB scan window covers every real
-	// document. Pages that bury <head> past 4KB are malformed
-	// enough that we'd rather fail-closed by returning the content
-	// unmodified than pay the full ToLower cost.
+	// <head> always lives at the top of valid HTML (and the spec requires
+	// <base> to live inside <head> too), so a 4KB window covers every
+	// real document. A page that buries <head> past 4KB is returned
+	// unmodified.
 	const headSearchBound = 4096
 	bound := len(content)
 	if bound > headSearchBound {
 		bound = headSearchBound
 	}
-	lower := bytes.ToLower(content[:bound])
-	searchFrom := 0
-	for {
-		idx := bytes.Index(lower[searchFrom:], []byte("<head"))
-		if idx == -1 {
-			return content
-		}
-		headIdx := searchFrom + idx
-
-		// Ensure this <head is a tag (followed by > or whitespace), not e.g. <header
-		after := headIdx + 5
-		if after < len(lower) && lower[after] != '>' && lower[after] != ' ' &&
-			lower[after] != '\t' && lower[after] != '\n' && lower[after] != '\r' &&
-			lower[after] != '/' {
-			searchFrom = after
-			continue
-		}
-
-		// Check we're not inside a <script> block by counting unclosed script tags
-		// before this position.
-		prefix := lower[:headIdx]
-		opens := bytes.Count(prefix, []byte("<script"))
-		closes := bytes.Count(prefix, []byte("</script"))
-		if opens > closes {
-			// Inside a script block — skip this <head> and keep searching
-			searchFrom = headIdx + 5
-			continue
-		}
-
-		closeIdx := bytes.IndexByte(content[headIdx:], '>')
-		if closeIdx == -1 {
-			return content
-		}
-		insertPos := headIdx + closeIdx + 1
-
-		// Inject <base> tag if the document doesn't already have one.
-		// This anchors relative URL resolution so that apps using relative
-		// paths (href="css/style.css") load correctly even after _S() strips
-		// the proxy prefix from the document URL. The base is anchored at the
-		// document's own directory (not the proxy root) so relative assets on
-		// non-root pages resolve under the right directory rather than the
-		// proxy root.
-		// docPath is derived from the request URL path, so it is
-		// attacker-influenced; HTML-escape the href value so a path containing
-		// a quote or angle bracket cannot break out of the attribute and inject
-		// markup. Proxied content shares the Muximux origin, so an unescaped
-		// path here would be reflected XSS.
-		var baseTag []byte
-		if !bytes.Contains(lower, []byte("<base ")) && !bytes.Contains(lower, []byte("<base>")) {
-			baseTag = []byte(`<base href="` + html.EscapeString(r.proxyPrefix+documentDir(docPath)) + `">`)
-		}
-
-		return bytes.Join([][]byte{content[:insertPos], baseTag, r.interceptorScript(), content[insertPos:]}, nil)
+	// ASCII only: bytes.ToLower can change the length of non-ASCII text
+	// (and of invalid UTF-8), and insertPos must be an offset in content.
+	lower := asciiLower(content[:bound])
+	insertPos := headInsertPos(lower)
+	if insertPos < 0 {
+		return content
 	}
+	// Inject <base> tag if the document doesn't already have one.
+	// This anchors relative URL resolution so that apps using relative
+	// paths (href="css/style.css") load correctly even after _S() strips
+	// the proxy prefix from the document URL. The base is anchored at the
+	// document's own directory (not the proxy root) so relative assets on
+	// non-root pages resolve under the right directory rather than the
+	// proxy root.
+	// docPath is derived from the request URL path, so it is
+	// attacker-influenced; HTML-escape the href value so a path containing
+	// a quote or angle bracket cannot break out of the attribute and inject
+	// markup. Proxied content shares the Muximux origin, so an unescaped
+	// path here would be reflected XSS.
+	var baseTag []byte
+	if !bytes.Contains(lower, []byte("<base ")) && !bytes.Contains(lower, []byte("<base>")) {
+		baseTag = []byte(`<base href="` + html.EscapeString(r.proxyPrefix+documentDir(docPath)) + `">`)
+	}
+
+	return bytes.Join([][]byte{content[:insertPos], baseTag, r.interceptorScript(), content[insertPos:]}, nil)
+}
+
+// asciiLower returns a copy of b with A-Z in lower case. Every other byte
+// stays as it is, so an offset in the copy is the same offset in b.
+func asciiLower(b []byte) []byte {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
+	}
+	return out
+}
+
+// headInsertPos returns the offset just after the document's <head> start
+// tag, or -1 when the document does not open with one. lower is the
+// lowercased start of the document.
+//
+// It reads the document from its first byte and accepts only what may
+// come before <head>: white space, comments, the doctype, an XML
+// declaration, the <html> start tag, <meta> and <link> tags, and complete
+// <script>, <style> and <title> elements. It
+// stops at anything else. A search for the text "<head" would also find
+// it inside an attribute value or in text, and a script inserted there
+// ends that attribute and turns the rest of it into markup.
+func headInsertPos(lower []byte) int {
+	i := 0
+	if bytes.HasPrefix(lower, []byte("\xef\xbb\xbf")) {
+		i = 3
+	}
+	for i < len(lower) {
+		rest := lower[i:]
+		switch {
+		case isASCIISpace(rest[0]):
+			i++
+		case bytes.HasPrefix(rest, []byte("<!--")):
+			end := bytes.Index(rest[4:], []byte("-->"))
+			if end < 0 {
+				return -1
+			}
+			i += 4 + end + 3
+		case bytes.HasPrefix(rest, []byte("<!")), bytes.HasPrefix(rest, []byte("<?")):
+			end := bytes.IndexByte(rest, '>')
+			if end < 0 {
+				return -1
+			}
+			i += end + 1
+		case hasTagName(rest, "html"):
+			end := tagEnd(rest)
+			if end < 0 {
+				return -1
+			}
+			i += end
+		case hasTagName(rest, "head"):
+			end := tagEnd(rest)
+			if end < 0 {
+				return -1
+			}
+			return i + end
+		case hasTagName(rest, "meta"), hasTagName(rest, "link"):
+			// Metadata before the head tag. The parser has opened the
+			// head already; the page still means its own tag.
+			end := tagEnd(rest)
+			if end < 0 {
+				return -1
+			}
+			i += end
+		case hasTagName(rest, "script"), hasTagName(rest, "style"), hasTagName(rest, "title"):
+			end := rawTextBlockEnd(rest)
+			if end < 0 {
+				return -1
+			}
+			i += end
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+// rawTextBlockEnd returns the offset just after the end tag of the script,
+// style or title element at the start of b, or -1.
+//
+// A script that holds "<!--" and then "<script" may be in the state where
+// its first "</script>" does not end it. This code does not follow those
+// states; it gives up, and the page gets no interceptor.
+func rawTextBlockEnd(b []byte) int {
+	open := tagEnd(b)
+	if open < 0 {
+		return -1
+	}
+	name := b[1:]
+	for n, c := range name {
+		if c == '>' || c == '/' || isASCIISpace(c) {
+			name = name[:n]
+			break
+		}
+	}
+	// The end tag is "</name" followed by white space, "/" or ">", so
+	// "</stylesheet" does not end a style element.
+	endTag := append([]byte("</"), name...)
+	closing := -1
+	for from := open; ; {
+		at := bytes.Index(b[from:], endTag)
+		if at < 0 {
+			return -1
+		}
+		after := from + at + len(endTag)
+		if after < len(b) && (b[after] == '>' || b[after] == '/' || isASCIISpace(b[after])) {
+			closing = from + at
+			break
+		}
+		from = after
+	}
+	body := b[open:closing]
+	if comment := bytes.Index(body, []byte("<!--")); comment >= 0 && bytes.Contains(body[comment:], []byte("<script")) {
+		return -1
+	}
+	// Like a start tag, an end tag ends at the first ">" outside quotes.
+	closeEnd := tagEnd(b[closing:])
+	if closeEnd < 0 {
+		return -1
+	}
+	return closing + closeEnd
+}
+
+// hasTagName reports whether b starts with the start tag <name: the name
+// followed by white space, "/" or ">", so "<head" does not match "<header".
+func hasTagName(b []byte, name string) bool {
+	if len(b) < len(name)+2 || b[0] != '<' || !bytes.HasPrefix(b[1:], []byte(name)) {
+		return false
+	}
+	c := b[len(name)+1]
+	return c == '>' || c == '/' || isASCIISpace(c)
+}
+
+// tagEnd returns the offset just after the ">" that ends the tag at the
+// start of b, or -1. A ">" inside a quoted attribute value does not end
+// the tag.
+func tagEnd(b []byte) int {
+	var quote byte
+	for i := 1; i < len(b); i++ {
+		c := b[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '>':
+			return i + 1
+		}
+	}
+	return -1
 }
 
 // maxRewriteSize is the maximum response body size (50 MB) that will be buffered
