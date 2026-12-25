@@ -1,6 +1,6 @@
 <script lang="ts">
   import { makeApp, type App } from '$lib/types';
-  import { createApp, deployGitHub, errorText, getGitHubInstallations, getGitHubJob, inspectGitHub, preflightGitHub, uninstallGitHub,
+  import { createApp, deployGitHub, errorText, getGitHubInstallations, getGitHubJob, inspectGitHub, preflightGitHub, uninstallGitHub, updateApp,
     type GitHubInspection, type GitHubInstallation, type GitHubInstallRequest, type GitHubPreflight } from '$lib/api';
 
   let { apps, onclose, oncreated }: {
@@ -25,6 +25,7 @@
   let installedUrl = $state('');
   let installations = $state<GitHubInstallation[]>([]);
   let confirmUninstallExisting = $state(false);
+  let reinstallApp = $state<App | null>(null);
   let selectedOption = $derived(inspection?.options.find(option => option.file === file));
   let existingInstallation = $derived(installations.find(item => item.project === project));
 
@@ -52,7 +53,7 @@
 
   async function inspect() {
     if (busy) return;
-    busy = true; error = ''; message = 'Inspecting repository...'; inspection = null; resetPlan();
+    busy = true; error = ''; message = 'Inspecting repository...'; inspection = null; reinstallApp = null; resetPlan();
     try {
       const result = await inspectGitHub(repository.trim());
       inspection = result;
@@ -76,18 +77,27 @@
       environment[entry.key] = entry.value;
     }
     return { repository: inspection.repository, commit: inspection.commit, project: project.trim(),
-      app_name: appName.trim(), file, service, internal_port: port, environment };
+      app_name: reinstallApp?.name ?? appName.trim(), file, service, internal_port: port, environment };
   }
 
   async function verify() {
     if (busy) return;
     busy = true; error = ''; message = 'Checking Compose resources and host ports...'; resetPlan();
-    try { preflight = await preflightGitHub(request()); }
+    try {
+      if (!reinstallApp && apps.some(app => app.name === appName.trim())) throw new Error('An app with this name is already in the catalog. Choose another name or remove the old app first.');
+      preflight = await preflightGitHub(request());
+    }
     catch (cause) { error = errorText(cause, 'Compatibility check failed.'); }
     finally { busy = false; message = ''; }
   }
 
   async function addCatalogApp(url: string) {
+    if (reinstallApp) {
+      await updateApp(reinstallApp.name, { ...reinstallApp, url, proxy: true });
+      await oncreated();
+      onclose();
+      return;
+    }
     await createApp(makeApp({ name: appName.trim(), url, order: apps.length, min_role: 'admin', proxy: true }));
     await oncreated();
     onclose();
@@ -96,7 +106,13 @@
   async function reconnect() {
     if (!existingInstallation || busy) return;
     busy = true; error = ''; message = 'Reconnecting the installation to Muximux...';
-    try { await addCatalogApp(existingInstallation.url); }
+    try {
+      if (apps.some(app => app.url.replace(/\/$/, '') === existingInstallation.url.replace(/\/$/, ''))) {
+        onclose();
+        return;
+      }
+      await addCatalogApp(existingInstallation.url);
+    }
     catch (cause) { error = errorText(cause, 'Could not reconnect the installation.'); }
     finally { busy = false; message = ''; }
   }
@@ -105,7 +121,13 @@
     if (!existingInstallation || !confirmUninstallExisting || busy) return;
     busy = true; error = ''; message = 'Stopping and archiving the previous deployment...';
     try {
+      const linked = apps.filter(app => app.url.replace(/\/$/, '') === existingInstallation.url.replace(/\/$/, ''));
+      if (linked.length > 1 || (linked.length === 1 && linked[0].name !== existingInstallation.app_name)) {
+        throw new Error('Other catalog links use this installation. Remove or change those links before reinstalling.');
+      }
       await uninstallGitHub(existingInstallation.project);
+      reinstallApp = linked[0] ?? null;
+      if (reinstallApp) appName = reinstallApp.name;
       installations = await getGitHubInstallations();
       confirmUninstallExisting = false;
       resetPlan();
@@ -173,7 +195,7 @@
           </label>
           <label>Installation name <input class="field" bind:value={project} oninput={resetPlan} /></label>
           <label>Internal HTTP port <input class="field" type="number" min="1" max="65535" bind:value={internalPort} oninput={resetPlan} /></label>
-          <label>App name in Muximux <input class="field" bind:value={appName} oninput={resetPlan} /></label>
+          <label>App name in Muximux <input class="field" bind:value={appName} disabled={!!reinstallApp} oninput={resetPlan} /></label>
         </div>
         <div class="border border-border rounded-lg p-3 space-y-1">
           <strong>Services in this Compose file</strong>
@@ -195,7 +217,7 @@
             <p>{existingInstallation.app_name || existingInstallation.project} · {existingInstallation.url}</p>
             <p class="text-text-muted">The dashboard entry may have been removed while its Compose project kept running.</p>
             <div class="flex gap-2 flex-wrap"><button class="btn btn-secondary" disabled={busy} onclick={reconnect}>Reconnect to dashboard</button><button class="btn btn-secondary" disabled={busy} onclick={() => confirmUninstallExisting = true}>Uninstall before reinstalling</button></div>
-            {#if confirmUninstallExisting}<div class="space-y-2"><p>Containers will stop. The checkout is archived and named volumes are preserved.</p><button class="btn btn-secondary" onclick={() => confirmUninstallExisting = false}>Cancel</button><button class="btn btn-primary" disabled={busy} onclick={uninstallExisting}>Confirm uninstall</button></div>{/if}
+            {#if confirmUninstallExisting}<div class="space-y-2"><p>Containers will stop. Local files are archived and are not automatically reconnected on reinstall; named volumes are preserved.</p><button class="btn btn-secondary" onclick={() => confirmUninstallExisting = false}>Cancel</button><button class="btn btn-primary" disabled={busy} onclick={uninstallExisting}>Confirm uninstall</button></div>{/if}
           </div>
         {:else}
           <button class="btn btn-secondary" disabled={busy} onclick={verify}>Check compatibility</button>

@@ -45,6 +45,37 @@ class InstallerTests(unittest.TestCase):
         ports = plan['override']['services']['web']['ports']
         self.assertEqual([entry['published'] for entry in ports], ['20000', '18000'])
 
+    def test_approved_ports_remain_valid_when_original_port_becomes_free(self):
+        details = {'project': 'example-app'}
+        plan = {'override': {'services': {'web': {'ports': installer.OverrideList([
+            {'target': 8080, 'published': '20000', 'host_ip': '0.0.0.0', 'protocol': 'tcp'},
+            {'target': 8080, 'published': '18000', 'host_ip': installer.GATEWAY, 'protocol': 'tcp'},
+        ])}}}}
+        config = {'services': {'web': {'ports': plan['override']['services']['web']['ports']}}}
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(installer, 'ROOT', Path(temp)), \
+             patch.object(installer, 'run', return_value=json.dumps(config)), \
+             patch.object(installer, 'docker_bindings', return_value=[]), \
+             patch.object(installer, 'check_external'), \
+             patch.object(installer, 'available', return_value=True) as available:
+            installer.validate_approved_plan(Path(temp), details, 'compose.yaml', plan)
+        self.assertEqual([call.args[1] for call in available.call_args_list], [20000, 18000])
+
+    def test_approved_port_is_rejected_when_taken(self):
+        details = {'project': 'example-app'}
+        plan = {'override': {'services': {'web': {'ports': installer.OverrideList([
+            {'target': 8080, 'published': '18000', 'host_ip': installer.GATEWAY, 'protocol': 'tcp'},
+        ])}}}}
+        config = {'services': {'web': {'ports': plan['override']['services']['web']['ports']}}}
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(installer, 'ROOT', Path(temp)), \
+             patch.object(installer, 'run', return_value=json.dumps(config)), \
+             patch.object(installer, 'docker_bindings', return_value=[]), \
+             patch.object(installer, 'check_external'), \
+             patch.object(installer, 'available', return_value=False):
+            with self.assertRaisesRegex(ValueError, '18000'):
+                installer.validate_approved_plan(Path(temp), details, 'compose.yaml', plan)
+
     def test_json_endpoint_is_not_accepted_as_web_ui(self):
         response = MagicMock()
         response.status = 200

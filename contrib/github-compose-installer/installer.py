@@ -26,6 +26,7 @@ SOCKET = Path(os.environ.get('MUXIMUX_INSTALL_SOCKET', '/run/muximux-installer/i
 GATEWAY = os.environ.get('MUXIMUX_INSTALL_GATEWAY', '172.17.0.1')
 COMPOSE_NAMES = {'compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'}
 JOBS = {}
+PLANS = {}
 LOCK = threading.Lock()
 
 
@@ -275,12 +276,39 @@ def build_plan(repo, details, compose):
             changed = True
         if changed:
             override['services'][service] = {'ports': OverrideList(ports)}
-    digest_data = {key: details[key] for key in ('repository', 'project', 'commit', 'file', 'service', 'internal_port', 'environment')}
-    digest_data.update({'gateway_port': gateway_port, 'changes': changes})
-    plan_hash = hashlib.sha256(json.dumps(digest_data, sort_keys=True).encode()).hexdigest()
+    plan_hash = plan_digest(details, gateway_port, changes)
     return {'plan_hash': plan_hash, 'gateway_port': gateway_port, 'changes': changes,
             'checks': ['Valid Compose', 'External resources found', 'Ports checked'],
             'override': override}
+
+
+def plan_digest(details, gateway_port, changes):
+    digest_data = {key: details[key] for key in ('repository', 'project', 'commit', 'file', 'service', 'internal_port', 'environment')}
+    digest_data.update({'gateway_port': gateway_port, 'changes': changes})
+    return hashlib.sha256(json.dumps(digest_data, sort_keys=True).encode()).hexdigest()
+
+
+def validate_approved_plan(repo, details, compose, plan):
+    """Check the approved final bindings without selecting a different plan."""
+    override_path = repo / 'compose.muximux.yaml'
+    override_path.write_text(yaml.safe_dump(plan['override']), encoding='utf-8')
+    cmd = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose, '-f', override_path.name]
+    config = json.loads(run(cmd + ['config', '--format', 'json'], cwd=repo, timeout=60))
+    check_external(config)
+    bindings = docker_bindings()
+    reserved = [(GATEWAY, int(p.name.removeprefix('.mux-port-')), 'tcp')
+                for p in ROOT.glob('*/.mux-port-*') if p.name.removeprefix('.mux-port-').isdigit()]
+    for service, item in (config.get('services') or {}).items():
+        for entry in item.get('ports') or []:
+            published = entry.get('published')
+            if published in (None, ''):
+                continue
+            host = entry.get('host_ip') or '0.0.0.0'
+            protocol = entry.get('protocol') or 'tcp'
+            port = int(published)
+            if not available(host, port, protocol, bindings, reserved):
+                raise ValueError(f'Approved port {host}:{port}/{protocol} for {service} is busy. Run compatibility again.')
+            reserved.append((host, port, protocol))
 
 
 def preflight(body):
@@ -293,7 +321,14 @@ def preflight(body):
         if clone(details['repository'], repo) != details['commit']:
             raise ValueError('The repository changed since inspection. Inspect it again.')
         compose = prepare_repo(repo, details)
-        plan = build_plan(repo, details, compose)
+        with LOCK:
+            plan = build_plan(repo, details, compose)
+            now = time.monotonic()
+            if len(PLANS) > 100:
+                PLANS.clear()
+            for key in [key for key, value in PLANS.items() if now - value['created'] >= 3600]:
+                PLANS.pop(key, None)
+            PLANS[plan['plan_hash']] = {'plan': plan, 'created': now}
         return {key: value for key, value in plan.items() if key != 'override'}
 
 
@@ -365,13 +400,19 @@ def deploy_worker(job_id, body):
             raise ValueError('The repository changed since inspection. Inspect it again.')
         compose = prepare_repo(staging, details)
         with LOCK:
-            plan = build_plan(staging, details, compose)
-            if plan['plan_hash'] != body['plan_hash']:
-                raise ValueError('Host port availability changed. Run the compatibility check again.')
+            if destination.exists():
+                raise ValueError('An installation with this name already exists.')
+            cached = PLANS.get(body['plan_hash'])
+            if not cached or time.monotonic() - cached['created'] >= 3600:
+                raise ValueError('The compatibility check expired. Run it again.')
+            plan = cached['plan']
+            if plan_digest(details, plan['gateway_port'], plan['changes']) != body['plan_hash']:
+                raise ValueError('Installation details changed. Run compatibility again.')
+            validate_approved_plan(staging, details, compose, plan)
             port = plan['gateway_port']
             (staging / f'.mux-port-{port}').touch()
             staging.rename(destination)
-        (destination / 'compose.muximux.yaml').write_text(yaml.safe_dump(plan['override']), encoding='utf-8')
+            PLANS.pop(body['plan_hash'], None)
         (destination / '.muximux.json').write_text(json.dumps({'app_name': details['app_name'], 'service': details['service'], 'compose_file': compose}) + '\n', encoding='utf-8')
         cmd = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose, '-f', 'compose.muximux.yaml']
         run(cmd + ['config', '--quiet'], cwd=destination, timeout=45)
