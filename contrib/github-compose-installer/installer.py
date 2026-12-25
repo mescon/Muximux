@@ -25,6 +25,7 @@ SOCKET = Path(os.environ.get('MUXIMUX_INSTALL_SOCKET', '/run/muximux-installer/i
 # when the container runs on a user-defined network.
 GATEWAY = os.environ.get('MUXIMUX_INSTALL_GATEWAY', '172.17.0.1')
 COMPOSE_NAMES = {'compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'}
+COMPOSE_VAR = re.compile(r'(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:\?|\?|:-|-|:\+|\+)([^}]*))?\}')
 JOBS = {}
 PLANS = {}
 LOCK = threading.Lock()
@@ -139,6 +140,89 @@ def services_in(path, repo=None):
     return result
 
 
+def env_file_paths(repo, compose):
+    """Resolve Compose env_file references inside the cloned project only."""
+    path = repo / compose
+    data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+    result = []
+    for service in (data.get('services') or {}).values():
+        if not isinstance(service, dict):
+            continue
+        raw = service.get('env_file') or []
+        for entry in raw if isinstance(raw, list) else [raw]:
+            name = entry.get('path') if isinstance(entry, dict) else entry
+            if not isinstance(name, str) or not name or '$' in name:
+                raise ValueError('Dynamic or invalid env_file path; fix the Compose file before installation.')
+            target = (path.parent / name).resolve()
+            if not target.is_relative_to(repo.resolve()) or target.is_dir():
+                raise ValueError(f'Environment file {name} is outside the repository.')
+            result.append(target)
+    return list(dict.fromkeys(result))
+
+
+def env_hints(repo, compose):
+    path = repo / compose
+    source = path.read_text(encoding='utf-8')
+    fields = {}
+    for match in COMPOSE_VAR.finditer(source):
+        key, operator, message = match.groups()
+        required = operator in ('?', ':?')
+        current = fields.setdefault(key, {'key': key, 'required': False, 'hint': '',
+                                          'secret': bool(re.search(r'(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)', key, re.I))})
+        if required:
+            current['required'] = True
+            current['hint'] = (message or '').strip()[:180]
+    for parent in (repo, path.parent):
+        for filename in ('.env.example', '.env.sample', 'example.env'):
+            candidate = parent / filename
+            if not candidate.is_file() or not candidate.resolve().is_relative_to(repo.resolve()):
+                continue
+            for line in candidate.read_text(encoding='utf-8', errors='replace').splitlines():
+                match = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=', line)
+                if match:
+                    key = match.group(1)
+                    fields.setdefault(key, {'key': key, 'required': False, 'hint': '',
+                                            'secret': bool(re.search(r'(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)', key, re.I))})
+    locations = [repo / '.env', path.parent / '.env', *env_file_paths(repo, compose)]
+    for field in fields.values():
+        field['configured'] = existing_env_value(locations, field['key'], repo)
+    return sorted(fields.values(), key=lambda field: (not field['required'], field['key']))[:80]
+
+
+def existing_env_value(paths, key, repo=None):
+    for path in paths:
+        if path.is_symlink() or (repo and not path.resolve().is_relative_to(repo.resolve())) or not path.is_file():
+            continue
+        for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+            match = re.match(r'^\s*(?:export\s+)?' + re.escape(key) + r'\s*=\s*(.*)$', line)
+            if match and match.group(1).strip().strip('"\''):
+                return True
+    return False
+
+
+def write_env(path, values):
+    if path.is_symlink():
+        raise ValueError(f'Environment file {path.name} is a symbolic link.')
+    lines = path.read_text(encoding='utf-8').splitlines() if path.is_file() else []
+    pending = dict(values)
+    seen = set()
+    result = []
+    for line in lines:
+        match = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=', line)
+        if match and match.group(1) in seen:
+            continue
+        if match and match.group(1) in pending:
+            key = match.group(1)
+            seen.add(key)
+            result.append(f"{key}='{pending.pop(key).replace(chr(39), chr(92) + chr(39))}'")
+        else:
+            result.append(line)
+    result.extend(f"{key}='{value.replace(chr(39), chr(92) + chr(39))}'" for key, value in pending.items())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('\n'.join(result) + '\n', encoding='utf-8')
+    path.chmod(0o600)
+
+
 def inspect(body):
     url, name = github_url(str(body.get('repository', '')))
     ROOT.mkdir(parents=True, exist_ok=True)
@@ -149,9 +233,11 @@ def inspect(body):
         dockerfile = (repo / 'Dockerfile').is_file() and (repo / 'Dockerfile').resolve().is_relative_to(repo.resolve())
         if not files and not dockerfile:
             raise ValueError('No Compose file or root Dockerfile was found.')
-        options = [{'file': f, 'services': services_in(repo / f, repo)} for f in files]
+        options = [{'file': f, 'services': services_in(repo / f, repo),
+                    'variables': env_hints(repo, f),
+                    'env_files': [str(path.relative_to(repo)) for path in env_file_paths(repo, f)]} for f in files]
         if dockerfile:
-            options.append({'file': 'Dockerfile', 'services': [{'name': 'app', 'image': 'build local', 'ports': exposed_ports(repo / 'Dockerfile'), 'build': True, 'volumes': [], 'warnings': []}]})
+            options.append({'file': 'Dockerfile', 'services': [{'name': 'app', 'image': 'build local', 'ports': exposed_ports(repo / 'Dockerfile'), 'build': True, 'volumes': [], 'warnings': []}], 'variables': [], 'env_files': []})
         return {'repository': url, 'name': name, 'commit': commit, 'options': options}
 
 
@@ -203,11 +289,23 @@ def prepare_repo(repo, details):
         if selected not in compose_files(repo) or service not in {item['name'] for item in services_in(repo / selected, repo)}:
             raise ValueError('Compose file or service not found.')
         compose = selected
+    if selected != 'Dockerfile':
+        required = [item['key'] for item in env_hints(repo, compose) if item['required']]
+        paths = [repo / '.env', (repo / compose).parent / '.env', *env_file_paths(repo, compose)]
+        missing = [key for key in required if not details['environment'].get(key)
+                   and not existing_env_value(paths, key, repo)]
+        if missing:
+            raise ValueError('Fill the required .env variables before checking compatibility: ' + ', '.join(missing))
+        for path in env_file_paths(repo, compose):
+            if not path.exists() and not details['environment']:
+                raise ValueError(f'Missing {path.relative_to(repo)}. Enter environment variables in the form.')
+    else:
+        paths = [repo / '.env']
     if details['environment']:
-        lines = [f"{key}={value}" for key, value in details['environment'].items()]
-        env_path = repo / '.env'
-        env_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-        env_path.chmod(0o600)
+        for path in dict.fromkeys(paths):
+            if not path.resolve().is_relative_to(repo.resolve()):
+                raise ValueError('Environment file is outside the repository.')
+            write_env(path, details['environment'])
     return compose
 
 

@@ -55,6 +55,12 @@ fixed in `installer.py`.
    Compose `ports`/`expose` or a local Dockerfile `EXPOSE`. With one candidate
    the UI fills it in; with several, the administrator chooses. If none is
    declared, the administrator can enter a port from the app documentation.
+   Inspection also lists required Compose substitutions and keys from nearby
+   `.env.example` files. The administrator can fill these before preflight.
+   Values are written to the project `.env`, the Compose directory `.env`,
+   and any in-repository `env_file` paths declared by the selected Compose
+   file. Existing entries are preserved, and generated files use mode `0600`.
+   Values are never returned in the inspection response.
 2. Preflight renders Compose, checks external networks and volumes,
    container names, Docker published ports, and host port availability.
    Conflicting published ports are proposed on free ports. It does not

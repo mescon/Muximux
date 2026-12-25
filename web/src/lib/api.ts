@@ -276,7 +276,8 @@ export async function createApp(app: Partial<App>): Promise<App> {
 }
 
 export type GitHubService = { name: string; image: string; ports: string[]; build: boolean; volumes: string[]; warnings: string[] };
-export type GitHubOption = { file: string; services: GitHubService[] };
+export type GitHubVariable = { key: string; required: boolean; configured: boolean; secret: boolean; hint: string };
+export type GitHubOption = { file: string; services: GitHubService[]; variables?: GitHubVariable[]; env_files?: string[] };
 export type GitHubInspection = { repository: string; name: string; commit: string; options: GitHubOption[] };
 export type GitHubInstallRequest = {
   repository: string; commit: string; project: string; file: string; service: string; app_name: string;

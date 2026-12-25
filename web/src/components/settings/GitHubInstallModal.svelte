@@ -17,7 +17,7 @@
   let appName = $state('');
   let internalPort = $state('');
   let manualPort = $state(false);
-  let variables = $state<{ key: string; value: string }[]>([]);
+  let variables = $state<{ key: string; value: string; required?: boolean; configured?: boolean; secret?: boolean; hint?: string }[]>([]);
   let preflight = $state<GitHubPreflight | null>(null);
   let confirmed = $state(false);
   let busy = $state(false);
@@ -54,9 +54,11 @@
   }
 
   function selectFile(value: string) {
+    const priorValues = new Map(variables.map(item => [item.key, item.value]));
     file = value;
     service = inspection?.options.find(option => option.file === value)?.services[0]?.name ?? '';
     suggestPort(inspection?.options.find(option => option.file === value)?.services[0]?.ports ?? []);
+    variables = (inspection?.options.find(option => option.file === value)?.variables ?? []).map(item => ({ ...item, value: priorValues.get(item.key) ?? '' }));
     resetPlan();
   }
 
@@ -68,7 +70,7 @@
 
   async function inspect() {
     if (busy) return;
-    busy = true; error = ''; message = 'Inspecting repository...'; inspection = null; reinstallApp = null; resetPlan();
+    busy = true; error = ''; message = 'Inspecting repository...'; inspection = null; variables = []; reinstallApp = null; resetPlan();
     try {
       const result = await inspectGitHub(repository.trim());
       inspection = result;
@@ -89,6 +91,8 @@
     const environment: Record<string, string> = {};
     for (const entry of variables) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.key)) throw new Error(`Invalid variable name: ${entry.key}`);
+      if (entry.required && !entry.configured && !entry.value.trim()) throw new Error(`Fill required variable ${entry.key} before checking compatibility.`);
+      if (!entry.value) continue;
       environment[entry.key] = entry.value;
     }
     return { repository: inspection.repository, commit: inspection.commit, project: project.trim(),
@@ -237,9 +241,12 @@
           {:else if portOptions.length === 0}<p class="text-text-muted">No port was declared by Compose or the Dockerfile. Consult the app documentation and enter its internal HTTP port.</p>{/if}
         </div>
         <div class="space-y-2">
-          <div class="flex items-center justify-between"><strong>Environment variables</strong><button class="btn btn-secondary btn-sm" onclick={() => { variables = [...variables, { key: '', value: '' }]; resetPlan(); }}>Add variable</button></div>
+          <div class="flex items-center justify-between"><strong>Environment variables (.env)</strong><button class="btn btn-secondary btn-sm" onclick={() => { variables = [...variables, { key: '', value: '' }]; resetPlan(); }}>Add variable</button></div>
+          {#if selectedOption?.env_files?.length}<p class="text-text-muted">Compose environment files: {selectedOption.env_files.join(', ')}. Entered values are written there before installation.</p>{/if}
+          {#if variables.some(item => item.required && !item.configured)}<p class="text-warning">Fill required variables before checking compatibility.</p>{/if}
           {#each variables as variable, index (index)}
-            <div class="flex gap-2"><input class="field" aria-label={`Variable ${index + 1} name`} placeholder="NAME" bind:value={variable.key} oninput={resetPlan} /><input class="field" aria-label={`Variable ${index + 1} value`} placeholder="Value" bind:value={variable.value} oninput={resetPlan} /><button class="btn btn-secondary" aria-label={`Remove variable ${index + 1}`} onclick={() => { variables = variables.filter((_, i) => i !== index); resetPlan(); }}>×</button></div>
+            <div class="flex gap-2"><input class="field" aria-label={`Variable ${index + 1} name`} placeholder="NAME" bind:value={variable.key} readonly={!!selectedOption?.variables?.some(item => item.key === variable.key)} oninput={resetPlan} /><input class="field" type={variable.secret ? 'password' : 'text'} aria-label={`Value of ${variable.key || `variable ${index + 1}`}`} placeholder={variable.configured ? 'Already set (optional override)' : variable.required ? 'Required' : 'Value'} bind:value={variable.value} oninput={resetPlan} /><button class="btn btn-secondary" aria-label={`Remove variable ${index + 1}`} onclick={() => { variables = variables.filter((_, i) => i !== index); resetPlan(); }}>×</button></div>
+            {#if variable.hint}<p class="text-text-muted">{variable.key}: {variable.hint}</p>{/if}
           {/each}
         </div>
         {#if existingInstallation}

@@ -16,6 +16,31 @@ SPEC.loader.exec_module(installer)
 
 
 class InstallerTests(unittest.TestCase):
+    def test_required_nested_env_file_is_prompted_and_written(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            (repo / 'deploy').mkdir()
+            (repo / 'compose.yaml').write_text('''services:
+  engine:
+    image: busybox
+    env_file: deploy/.env
+    environment:
+      OUTFLARE_SECRET_KEY: ${OUTFLARE_SECRET_KEY:?set it in deploy/.env}
+''')
+            (repo / 'deploy' / '.env.example').write_text('OUTFLARE_SECRET_KEY=\n')
+            hints = installer.env_hints(repo, 'compose.yaml')
+            self.assertEqual(hints[0]['key'], 'OUTFLARE_SECRET_KEY')
+            self.assertTrue(hints[0]['required'])
+            self.assertTrue(hints[0]['secret'])
+            details = {'file': 'compose.yaml', 'service': 'engine', 'environment': {}}
+            with self.assertRaisesRegex(ValueError, 'OUTFLARE_SECRET_KEY'):
+                installer.prepare_repo(repo, details)
+            details['environment'] = {'OUTFLARE_SECRET_KEY': 'generated-secret'}
+            self.assertEqual(installer.prepare_repo(repo, details), 'compose.yaml')
+            self.assertTrue((repo / '.env').is_file())
+            self.assertTrue((repo / 'deploy' / '.env').is_file())
+            self.assertIn('generated-secret', (repo / 'deploy' / '.env').read_text())
+
     def test_inspection_includes_compose_and_dockerfile_port_hints(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
