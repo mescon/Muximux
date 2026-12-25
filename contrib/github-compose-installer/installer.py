@@ -269,7 +269,7 @@ def request_details(body):
         internal_port = int(body.get('internal_port', 0))
     except (TypeError, ValueError) as exc:
         raise ValueError('Enter a valid internal HTTP port.') from exc
-    if not 1 <= internal_port <= 65535:
+    if not 0 <= internal_port <= 65535:
         raise ValueError('Enter a valid internal HTTP port.')
     return {'repository': url, 'project': project, 'commit': commit, 'file': selected,
             'service': service, 'app_name': app_name, 'internal_port': internal_port,
@@ -364,6 +364,41 @@ def check_external(config):
             raise ValueError(f'Container name "{container_name}" for {service} is already in use.')
 
 
+def internal_port_candidates(repo, compose, selected, service):
+    """Find TCP targets after Compose interpolation, then use source hints."""
+    candidates = set()
+    for entry in service.get('ports') or []:
+        if (entry.get('protocol') or 'tcp').lower() != 'tcp':
+            continue
+        target = str(entry.get('target', ''))
+        if target.isdigit() and 1 <= int(target) <= 65535:
+            candidates.add(int(target))
+    for entry in service.get('expose') or []:
+        number, _, protocol = str(entry).partition('/')
+        if number.isdigit() and 1 <= int(number) <= 65535 and protocol.lower() in ('', 'tcp'):
+            candidates.add(int(number))
+    if compose == 'compose.muximux.generated.yaml':
+        source_ports = exposed_ports(repo / 'Dockerfile')
+    else:
+        source_path = repo / compose
+        source_ports = next((item['ports'] for item in services_in(source_path, repo) if item['name'] == selected), []) if source_path.is_file() else []
+    for entry in source_ports:
+        number, _, protocol = str(entry).split(':')[-1].partition('/')
+        if number.isdigit() and 1 <= int(number) <= 65535 and protocol.lower() in ('', 'tcp'):
+            candidates.add(int(number))
+    image = service.get('image')
+    if image and not candidates:
+        try:
+            image_info = json.loads(run(['docker', 'image', 'inspect', image], timeout=10))
+            for entry in (image_info[0].get('Config', {}).get('ExposedPorts') or {}):
+                number, _, protocol = entry.partition('/')
+                if number.isdigit() and 1 <= int(number) <= 65535 and protocol.lower() in ('', 'tcp'):
+                    candidates.add(int(number))
+        except (RuntimeError, ValueError, IndexError, KeyError):
+            pass
+    return sorted(candidates)
+
+
 def build_plan(repo, details, compose):
     base = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose]
     config = json.loads(run(base + ['config', '--format', 'json'], cwd=repo, timeout=60))
@@ -374,6 +409,14 @@ def build_plan(repo, details, compose):
     if services[selected].get('network_mode') == 'host':
         raise ValueError('The selected service uses host networking and cannot be connected through an isolated port.')
     check_external(config)
+    candidates = internal_port_candidates(repo, compose, selected, services[selected])
+    if details['internal_port'] == 0:
+        if len(candidates) == 1:
+            details['internal_port'] = candidates[0]
+        else:
+            return {'needs_port': True, 'internal_port': 0, 'port_candidates': candidates,
+                    'gateway_port': 0, 'plan_hash': '', 'changes': [],
+                    'checks': ['Valid Compose', 'External resources checked', 'HTTP port not identified yet']}
     bindings = docker_bindings()
     reserved = [(GATEWAY, int(p.name.removeprefix('.mux-port-')), 'tcp')
                 for p in ROOT.glob('*/.mux-port-*') if p.name.removeprefix('.mux-port-').isdigit()]
@@ -410,7 +453,8 @@ def build_plan(repo, details, compose):
     plan_hash = plan_digest(details, gateway_port, changes)
     return {'plan_hash': plan_hash, 'gateway_port': gateway_port, 'changes': changes,
             'checks': ['Valid Compose', 'External resources found', 'Ports checked'],
-            'override': override}
+            'internal_port': details['internal_port'], 'port_candidates': candidates,
+            'needs_port': False, 'override': override}
 
 
 def plan_digest(details, gateway_port, changes):
@@ -454,6 +498,8 @@ def preflight(body):
         compose = prepare_repo(repo, details)
         with LOCK:
             plan = build_plan(repo, details, compose)
+            if plan.get('needs_port'):
+                return plan
             now = time.monotonic()
             if len(PLANS) > 100:
                 PLANS.clear()
@@ -521,6 +567,8 @@ def deploy_worker(job_id, body):
     staging = ROOT / f'.install-{job_id}'
     try:
         details = request_details(body)
+        if details['internal_port'] == 0:
+            raise ValueError('Set the internal HTTP port before deployment.')
         if not re.fullmatch(r'[0-9a-f]{64}', str(body.get('plan_hash', ''))):
             raise ValueError('Run the compatibility check before deployment.')
         ROOT.mkdir(parents=True, exist_ok=True)

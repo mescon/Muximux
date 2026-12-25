@@ -55,6 +55,11 @@ fixed in `installer.py`.
    Compose `ports`/`expose` or a local Dockerfile `EXPOSE`. With one candidate
    the UI fills it in; with several, the administrator chooses. If none is
    declared, the administrator can enter a port from the app documentation.
+   The compatibility check can start with no internal port. It checks Compose
+   and external resources, then resolves a unique TCP target from the rendered
+   Compose file, Dockerfile hints, or a locally available image. If several
+   ports or none remain, it reports that the port must be selected before
+   deployment; the administrator can then rerun the check.
    Inspection also lists required Compose substitutions and keys from nearby
    `.env.example` files. The administrator can fill these before preflight.
    Values are written to the project `.env`, the Compose directory `.env`,

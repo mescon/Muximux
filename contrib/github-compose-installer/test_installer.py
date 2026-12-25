@@ -16,6 +16,29 @@ SPEC.loader.exec_module(installer)
 
 
 class InstallerTests(unittest.TestCase):
+    def test_portless_preflight_checks_compose_then_auto_detects_expose(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            compose = repo / 'compose.yaml'
+            compose.write_text('services:\n  engine:\n    image: busybox:latest\n')
+            details = {'repository': 'https://github.com/example/app.git', 'project': 'fixture-portless',
+                       'commit': 'a' * 40, 'file': 'compose.yaml', 'service': 'engine',
+                       'app_name': 'Fixture', 'internal_port': 0, 'environment': {}}
+            config = {'services': {'engine': {'image': 'busybox:latest'}}}
+            with patch.object(installer, 'ROOT', repo), patch.object(installer, 'check_external'), \
+                 patch.object(installer, 'docker_bindings', return_value=[]), \
+                 patch.object(installer, 'next_port', return_value=18001), \
+                 patch.object(installer, 'run', side_effect=lambda args, **kwargs: json.dumps(config) if args[1] == 'compose' else '[]'):
+                plan = installer.build_plan(repo, details, 'compose.yaml')
+                self.assertTrue(plan['needs_port'])
+                self.assertEqual(plan['internal_port'], 0)
+                compose.write_text('services:\n  engine:\n    image: busybox:latest\n    expose:\n      - "3000"\n')
+                config['services']['engine']['expose'] = ['3000/tcp']
+                plan = installer.build_plan(repo, details, 'compose.yaml')
+                self.assertFalse(plan['needs_port'])
+                self.assertEqual(plan['internal_port'], 3000)
+                self.assertEqual(details['internal_port'], 3000)
+
     def test_required_nested_env_file_is_prompted_and_written(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)

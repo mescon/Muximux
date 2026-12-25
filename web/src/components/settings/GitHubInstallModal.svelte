@@ -90,10 +90,10 @@
     finally { busy = false; message = ''; }
   }
 
-  function request(): GitHubInstallRequest {
+  function request(requirePort = false): GitHubInstallRequest {
     if (!inspection || !file || !service) throw new Error('Inspect a repository and select a service.');
-    const port = Number(internalPort);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(portOptions.length > 1 ? 'Choose the HTTP port used by the web UI.' : 'Enter an internal HTTP port.');
+    const port = internalPort.trim() ? Number(internalPort) : 0;
+    if (!Number.isInteger(port) || port < (requirePort ? 1 : 0) || port > 65535) throw new Error('Enter a valid internal HTTP port.');
     const environment: Record<string, string> = {};
     for (const entry of variables) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.key)) throw new Error(`Invalid variable name: ${entry.key}`);
@@ -110,7 +110,9 @@
     busy = true; error = ''; message = 'Checking Compose resources and host ports...'; resetPlan();
     try {
       if (!reinstallApp && apps.some(app => app.name === appName.trim())) throw new Error('An app with this name is already in the catalog. Choose another name or remove the old app first.');
-      preflight = await preflightGitHub(request());
+      const result = await preflightGitHub(request());
+      if (result.internal_port && !internalPort) internalPort = String(result.internal_port);
+      preflight = result;
     }
     catch (cause) { error = errorText(cause, 'Compatibility check failed.'); }
     finally { busy = false; message = ''; }
@@ -165,9 +167,9 @@
     if (busy) return;
     busy = true; error = '';
     try {
-      if (!preflight || !confirmed) throw new Error('Review and confirm the compatibility plan.');
+      if (!preflight?.plan_hash || !confirmed) throw new Error('Review and confirm the compatibility plan.');
       message = 'Building and starting the Compose project...';
-      const job = await deployGitHub({ ...request(), plan_hash: preflight.plan_hash });
+      const job = await deployGitHub({ ...request(true), plan_hash: preflight.plan_hash });
       let url = '';
       for (let attempt = 0; attempt < 600; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 3000));
@@ -226,13 +228,13 @@
                 internalPort = manualPort ? '' : event.currentTarget.value;
                 resetPlan();
               }}>
-                {#if portOptions.length > 1}<option value="" disabled>Select a detected port</option>{/if}
+                {#if portOptions.length > 1}<option value="">Detect during compatibility check</option>{/if}
                 {#each portOptions as port (port)}<option value={port}>{port}/tcp</option>{/each}
                 <option value="manual">Other port...</option>
               </select>
             {/if}
             {#if manualPort || portOptions.length === 0}
-              <input class="field" type="number" min="1" max="65535" placeholder="e.g. 8080" bind:value={internalPort} oninput={resetPlan} />
+              <input class="field" type="number" min="1" max="65535" placeholder="Optional before compatibility check" bind:value={internalPort} oninput={resetPlan} />
             {/if}
           </label>
           <label>App name in Muximux <input class="field" bind:value={appName} disabled={!!reinstallApp} oninput={resetPlan} /></label>
@@ -244,7 +246,7 @@
             {#each option.warnings as warning (warning)}<p class="text-warning">⚠ {warning}</p>{/each}
           {/each}
           {#if portOptions.length > 1}<p class="text-text-muted">Choose the port serving the HTML web UI. Other ports may serve an API or metrics endpoint.</p>
-          {:else if portOptions.length === 0}<p class="text-text-muted">No port was declared by Compose or the Dockerfile. Consult the app documentation and enter its internal HTTP port.</p>{/if}
+          {:else if portOptions.length === 0}<p class="text-text-muted">No port was declared by Compose or the Dockerfile. You can still check compatibility; a port may be requested afterward.</p>{/if}
         </div>
         <div class="space-y-2">
           <div class="flex items-center justify-between"><strong>Environment variables (.env)</strong><button class="btn btn-secondary btn-sm" onclick={() => { variables = [...variables, { key: '', value: '' }]; resetPlan(); }}>Add variable</button></div>
@@ -269,13 +271,22 @@
         {#if preflight && !existingInstallation}
           <div class="border border-border rounded-lg p-3 space-y-1" role="status">
             <strong>Plan</strong>
-            <p>Reserved Muximux port: {preflight.gateway_port}</p>
+            {#if preflight.plan_hash}<p>Internal HTTP port: {preflight.internal_port} · reserved Muximux port: {preflight.gateway_port}</p>{/if}
             <p>{preflight.checks.join(' · ')}</p>
-            {#each preflight.changes as change (`${change.service}-${change.from}`)}<p>{change.service}: {change.from} → {change.to}</p>{/each}
-            {#if preflight.changes.length === 0}<p>No published port conflicts found.</p>{/if}
+            {#if preflight.needs_port}
+              <p>The Compose file was checked. Choose a detected web UI port or enter the port from the app documentation, then check again.</p>
+              {#if preflight.port_candidates?.length}
+                <select class="field" aria-label="Detected HTTP port" value={internalPort} onchange={event => { internalPort = event.currentTarget.value; confirmed = false; }}><option value="">Choose a web UI port</option>{#each preflight.port_candidates as candidate}<option value={candidate}>{candidate}/tcp</option>{/each}</select>
+              {:else}
+                <input class="field" type="number" min="1" max="65535" aria-label="HTTP port after check" placeholder="Web UI HTTP port" value={internalPort} oninput={event => { internalPort = event.currentTarget.value; confirmed = false; }} />
+              {/if}
+            {:else}
+              {#each preflight.changes as change (`${change.service}-${change.from}`)}<p>{change.service}: {change.from} → {change.to}</p>{/each}
+              {#if preflight.changes.length === 0}<p>No published port conflicts found.</p>{/if}
+            {/if}
           </div>
-          <label class="flex gap-2 items-start"><input type="checkbox" bind:checked={confirmed} /> I reviewed the plan and trust this repository.</label>
-          <button class="btn btn-primary" disabled={busy || !confirmed} onclick={install}>Install and add app</button>
+          {#if preflight.plan_hash}<label class="flex gap-2 items-start"><input type="checkbox" bind:checked={confirmed} /> I reviewed the plan and trust this repository.</label>
+          <button class="btn btn-primary" disabled={busy || !confirmed} onclick={install}>Install and add app</button>{/if}
         {/if}
       {/if}
       {#if message}<p role="status">{message}</p>{/if}

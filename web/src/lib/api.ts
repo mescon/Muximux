@@ -285,6 +285,7 @@ export type GitHubInstallRequest = {
 };
 export type GitHubPreflight = {
   plan_hash: string; gateway_port: number; checks: string[];
+  needs_port?: boolean; internal_port?: number; port_candidates?: number[];
   changes: { service: string; from: string; to: string }[];
 };
 export type GitHubDeployRequest = GitHubInstallRequest & { plan_hash: string };
