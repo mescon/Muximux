@@ -47,16 +47,28 @@ class InstallerTests(unittest.TestCase):
         response = MagicMock()
         response.status = 200
         response.getheader.return_value = 'application/json; charset=utf-8'
+        response.read.return_value = b'{"name":"API"}'
         connection = MagicMock()
         connection.getresponse.return_value = response
         with patch.object(installer.http.client, 'HTTPConnection', return_value=connection):
-            self.assertIn('serves JSON', installer.web_ui_warning(18000))
+            self.assertEqual(installer.web_response('localhost', 18000), 'json')
         response.getheader.return_value = 'text/html; charset=utf-8'
+        response.read.return_value = b'<html><title>App</title></html>'
         with patch.object(installer.http.client, 'HTTPConnection', return_value=connection):
-            self.assertEqual(installer.web_ui_warning(18000), '')
+            self.assertEqual(installer.web_response('localhost', 18000), 'html')
         response.getheader.return_value = 'text/plain'
+        response.read.return_value = b'OK'
         with patch.object(installer.http.client, 'HTTPConnection', return_value=connection):
-            self.assertIn('not an HTML web UI', installer.web_ui_warning(18000))
+            self.assertEqual(installer.web_response('localhost', 18000), 'other')
+
+    def test_unique_alternate_html_port(self):
+        plan = {'override': {'services': {'web': {'ports': [
+            {'target': 3000, 'published': '3000', 'host_ip': '0.0.0.0'},
+            {'target': 5173, 'published': '5173', 'host_ip': '0.0.0.0'},
+            {'target': 3000, 'published': '18000', 'host_ip': installer.GATEWAY},
+        ]}}}}
+        with patch.object(installer, 'web_response', side_effect=lambda _, port: 'html' if str(port) == '5173' else 'json'):
+            self.assertEqual(installer.alternate_html_port(plan, 'web', 18000, 3000), 5173)
 
 
 if __name__ == '__main__':

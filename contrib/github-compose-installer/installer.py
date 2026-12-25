@@ -297,28 +297,58 @@ def preflight(body):
         return {key: value for key, value in plan.items() if key != 'override'}
 
 
-def web_ui_warning(port):
-    """A JSON API at / is not a suitable default iframe destination."""
-    for _ in range(6):
-        try:
-            connection = http.client.HTTPConnection(GATEWAY, port, timeout=3)
-            connection.request('GET', '/', headers={'Accept': 'text/html'})
-            response = connection.getresponse()
-            content_type = response.getheader('Content-Type', '').lower()
-            status = response.status
-            location = response.getheader('Location', '')
-            connection.close()
-            if status >= 500:
-                time.sleep(2)
-                continue
-            if 'application/json' in content_type or '+json' in content_type:
-                return 'The selected internal port serves JSON rather than a web page. Choose the web UI port in the repository and update the gateway mapping before adding this app.'
-            if 'text/html' in content_type or 'application/xhtml+xml' in content_type or (300 <= status < 400 and location):
-                return ''
-            return f'The selected port responded with HTTP {status} ({content_type or "unknown content type"}), not an HTML web UI. Check the internal port before adding this app.'
-        except (OSError, TimeoutError, http.client.HTTPException):
-            time.sleep(2)
-    return 'The selected web UI did not respond after deployment. Check the internal HTTP port before adding this app.'
+def web_response(host, port):
+    """Probe with GET because many web apps reject HEAD."""
+    connection = http.client.HTTPConnection(host, int(port), timeout=3)
+    try:
+        connection.request('GET', '/', headers={'Accept': 'text/html'})
+        response = connection.getresponse()
+        content_type = response.getheader('Content-Type', '').lower()
+        location = response.getheader('Location', '')
+        prefix = response.read(2048).lstrip().lower()
+        if response.status >= 400:
+            return 'error'
+        if 'text/html' in content_type or 'application/xhtml+xml' in content_type or prefix.startswith((b'<!doctype html', b'<html')):
+            return 'html'
+        if 'application/json' in content_type or '+json' in content_type or prefix.startswith((b'{', b'[')):
+            return 'json'
+        if 300 <= response.status < 400 and location:
+            return 'html'
+        return 'other'
+    except (OSError, TimeoutError, http.client.HTTPException):
+        return 'unavailable'
+    finally:
+        connection.close()
+
+
+def gateway_response(port, attempts=20):
+    result = 'unavailable'
+    for _ in range(attempts):
+        result = web_response(GATEWAY, port)
+        if result != 'unavailable':
+            return result
+        time.sleep(1)
+    return result
+
+
+def alternate_html_port(plan, service, gateway_port, selected_port):
+    """Select another published target only when exactly one serves HTML."""
+    candidates = set()
+    entries = plan['override']['services'][service]['ports']
+    for entry in entries:
+        target, published = entry.get('target'), entry.get('published')
+        host = entry.get('host_ip') or '0.0.0.0'
+        if str(target) == str(selected_port) or str(published) == str(gateway_port):
+            continue
+        if entry.get('protocol', 'tcp') != 'tcp' or not str(published).isdigit() or not str(target).isdigit():
+            continue
+        if host in ('0.0.0.0', ''):
+            host = '127.0.0.1'
+        if ':' in host:
+            continue
+        if web_response(host, published) == 'html':
+            candidates.add(int(target))
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def deploy_worker(job_id, body):
@@ -347,9 +377,24 @@ def deploy_worker(job_id, body):
         run(cmd + ['config', '--quiet'], cwd=destination, timeout=45)
         run(cmd + ['up', '-d', '--build'], cwd=destination, timeout=1800)
         url = f'http://{GATEWAY}:{port}'
-        result = {'state': 'done', 'url': url, 'warning': web_ui_warning(port), 'project': details['project'],
+        ui_result = gateway_response(port)
+        corrected_port = None
+        if ui_result == 'json':
+            corrected_port = alternate_html_port(plan, details['service'], port, details['internal_port'])
+            if corrected_port is not None:
+                plan['override']['services'][details['service']]['ports'][-1]['target'] = corrected_port
+                (destination / 'compose.muximux.yaml').write_text(yaml.safe_dump(plan['override']), encoding='utf-8')
+                run(cmd + ['config', '--quiet'], cwd=destination, timeout=45)
+                run(cmd + ['up', '-d', '--no-build'], cwd=destination, timeout=180)
+                ui_result = gateway_response(port)
+        result = {'state': 'done', 'url': url, 'project': details['project'],
                   'service': details['service'], 'repository': details['repository'], 'commit': details['commit'],
                   'changes': plan['changes']}
+        if corrected_port is not None and ui_result == 'html':
+            result['ui_port_corrected'] = {'from': details['internal_port'], 'to': corrected_port}
+        elif ui_result != 'html':
+            result['warning'] = (f'The selected internal port did not serve an HTML web UI ({ui_result}). '
+                                 f'The project remains installed at {url}; correct the gateway mapping before adding the app.')
         with LOCK:
             JOBS[job_id] = result
     except Exception as exc:

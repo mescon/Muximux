@@ -60,9 +60,10 @@ fixed in `installer.py`.
    must confirm the proposed changes. When the selected service publishes
    multiple ports, the UI requires an explicit internal port rather than
    assuming the first is the web UI. After deployment, the helper performs
-   a GET on the selected port and refuses to add an endpoint that serves
-   JSON to the dashboard. A verified result is added as an admin-only
-   Muximux app.
+   a GET on the selected port. If it serves JSON, the helper checks other
+   published ports for an HTML UI and corrects the gateway target only when
+   exactly one candidate exists. Otherwise it does not add the endpoint to
+   the dashboard. A verified result is added as an admin-only Muximux app.
 
 If the process deploys successfully but creating the dashboard entry fails,
 the UI reports the service URL so an administrator can add it manually.
