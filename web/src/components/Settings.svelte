@@ -16,13 +16,14 @@
   import GatewayTab from './settings/GatewayTab.svelte';
   import DiscoveryTab from './settings/DiscoveryTab.svelte';
   import DiscoverModal from './settings/DiscoverModal.svelte';
+  import GitHubInstallModal from './settings/GitHubInstallModal.svelte';
   import GeneralTab from './settings/GeneralTab.svelte';
   import SecurityTab from './settings/SecurityTab.svelte';
   import ThemeTab from './settings/ThemeTab.svelte';
   import { get } from 'svelte/store';
   import { selectedFamily, variantMode, setThemeFamily, setVariantMode } from '$lib/themeStore';
   import { isMobileViewport } from '$lib/useSwipe';
-  import { exportConfig, parseImportedConfig, fetchConfig, errorText, type ImportedConfig } from '$lib/api';
+  import { API_BASE, exportConfig, parseImportedConfig, fetchConfig, errorText, type ImportedConfig } from '$lib/api';
   import { slugify, findSlugConflict } from '$lib/slug';
   import { toasts } from '$lib/toastStore';
   import { customBindings, getKeybindingsForConfig, initKeybindings } from '$lib/keybindingsStore';
@@ -55,6 +56,7 @@
   export function handleEscape(): boolean {
     if (saving) return true;
     if (showIconBrowser) { showIconBrowser = false; iconBrowserTarget = null; return true; }
+    if (showGitHubInstaller) { showGitHubInstaller = false; return true; }
     if (editingApp) { cancelEditApp(); return true; }
     if (editingGroup) { cancelEditGroup(); return true; }
     if (showAddApp) { showAddApp = false; return true; }
@@ -67,6 +69,9 @@
 
   onMount(() => {
     isMobile = isMobileViewport();
+    void fetch(`${API_BASE}/github-install/health`).then(response => {
+      githubInstallerAvailable = response.ok;
+    }).catch(() => { githubInstallerAvailable = false; });
     const handleResize = () => { isMobile = isMobileViewport(); };
     window.addEventListener('resize', handleResize);
 
@@ -145,6 +150,8 @@
   let editAppErrors = $state<Record<string, string>>({});
   let editGroupErrors = $state<Record<string, string>>({});
   let showAddApp = $state(false);
+  let showGitHubInstaller = $state(false);
+  let githubInstallerAvailable = $state(false);
   let addAppStep = $state<'choose' | 'configure'>('choose');
   let addAppSearch = $state('');
   let addAppSearchLower = $derived(addAppSearch.toLowerCase());
@@ -299,7 +306,7 @@
   let pendingRebase = $state.raw<Config | null>(null);
   // Set once a save succeeded: the dialog is closing, later pushes are moot.
   let closed = false;
-  let subModalOpen = $derived(!!editingApp || !!editingGroup || showAddApp || showAddGroup);
+  let subModalOpen = $derived(!!editingApp || !!editingGroup || showAddApp || showAddGroup || showGitHubInstaller);
 
   /**
    * Rebases the unsaved edits onto a fresh server config (a push, a
@@ -935,6 +942,14 @@
   onimported={handleDiscoverImported}
 />
 
+{#if showGitHubInstaller}
+  <GitHubInstallModal
+    apps={localApps}
+    onclose={() => { showGitHubInstaller = false; }}
+    oncreated={async () => { rebase(await fetchConfig()); }}
+  />
+{/if}
+
 <!-- Add App Modal -->
 {#if showAddApp}
   <div
@@ -993,6 +1008,16 @@
 
           <!-- Custom App card -->
           {#if !addAppSearch}
+            {#if githubInstallerAvailable}<button
+              class="w-full flex items-center gap-3 p-3 mb-2 rounded-lg border-2 border-dashed border-border-subtle hover:border-border-strong hover:bg-bg-hover transition-colors text-start"
+              onclick={() => { showAddApp = false; showGitHubInstaller = true; }}
+            >
+              <div class="w-10 h-10 rounded-lg bg-bg-elevated flex items-center justify-center flex-shrink-0" aria-hidden="true">GH</div>
+              <div>
+                <div class="text-sm font-medium text-text-primary">Install from GitHub</div>
+                <div class="text-xs text-text-muted">Inspect a Compose project, check host ports, then install it.</div>
+              </div>
+            </button>{/if}
             <button
               class="w-full flex items-center gap-3 p-3 mb-4 rounded-lg border-2 border-dashed border-border-subtle hover:border-border-strong hover:bg-bg-hover transition-colors text-start"
               onclick={startCustomApp}

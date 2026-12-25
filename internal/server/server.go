@@ -172,6 +172,9 @@ func New(cfg *config.Config, configPath string, dataDir string, version, commit,
 			next(w, r)
 		}
 	})
+	if socket := githubInstallerSocket(); socket != "" {
+		mux.HandleFunc("/api/github-install/", requireAdmin(githubInstallerProxy(socket)))
+	}
 
 	s.loginLimiter = registerAuthRoutes(mux, authHandler, wsHub, authMiddleware)
 

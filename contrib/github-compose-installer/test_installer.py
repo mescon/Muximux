@@ -1,0 +1,48 @@
+"""Focused offline tests for URL validation and port planning."""
+import importlib.util
+import socketserver
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+# Windows has no UnixStreamServer; tests exercise only the pure planning code.
+if not hasattr(socketserver, 'UnixStreamServer'):
+    socketserver.UnixStreamServer = socketserver.TCPServer
+SPEC = importlib.util.spec_from_file_location('installer', Path(__file__).with_name('installer.py'))
+installer = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(installer)
+
+
+class InstallerTests(unittest.TestCase):
+    def test_github_url_rejects_other_hosts_and_extra_paths(self):
+        for value in ('https://github.com.evil.test/a/b', 'http://github.com/a/b',
+                      'https://github.com/a/b/tree/main', 'https://github.com/a/b?x=1'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                installer.github_url(value)
+        self.assertEqual(installer.github_url('https://github.com/example/app'),
+                         ('https://github.com/example/app.git', 'app'))
+
+    def test_conflicting_port_is_remapped(self):
+        details = {'repository': 'https://github.com/example/app.git', 'project': 'example-app',
+                   'commit': 'a' * 40, 'file': 'compose.yaml', 'service': 'web',
+                   'internal_port': 8080, 'environment': {}}
+        config = {'services': {'web': {'ports': [
+            {'target': 8080, 'published': '8080', 'host_ip': '0.0.0.0', 'protocol': 'tcp'}]}}}
+        def command(args, **_):
+            if args[-3:] == ['config', '--format', 'json']:
+                import json
+                return json.dumps(config)
+            return ''
+        with patch.object(installer, 'run', side_effect=command), \
+             patch.object(installer, 'docker_bindings', return_value=[('0.0.0.0', 8080, 'tcp')]), \
+             patch.object(installer, 'available', side_effect=lambda host, port, *_: port not in (8080,)), \
+             patch.object(installer, 'check_external'):
+            plan = installer.build_plan(Path('.'), details, 'compose.yaml')
+        self.assertEqual(plan['changes'][0]['from'], '0.0.0.0:8080/tcp')
+        self.assertEqual(plan['changes'][0]['to'], '0.0.0.0:20000/tcp')
+        ports = plan['override']['services']['web']['ports']
+        self.assertEqual([entry['published'] for entry in ports], ['20000', '18000'])
+
+
+if __name__ == '__main__':
+    unittest.main()

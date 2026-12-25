@@ -1,0 +1,177 @@
+<script lang="ts">
+  import { makeApp, type App } from '$lib/types';
+  import { createApp, deployGitHub, errorText, getGitHubJob, inspectGitHub, preflightGitHub,
+    type GitHubInspection, type GitHubInstallRequest, type GitHubPreflight } from '$lib/api';
+
+  let { apps, onclose, oncreated }: {
+    apps: App[];
+    onclose: () => void;
+    oncreated: () => Promise<void>;
+  } = $props();
+
+  let repository = $state('');
+  let inspection = $state<GitHubInspection | null>(null);
+  let file = $state('');
+  let service = $state('');
+  let project = $state('');
+  let appName = $state('');
+  let internalPort = $state('');
+  let variables = $state<{ key: string; value: string }[]>([]);
+  let preflight = $state<GitHubPreflight | null>(null);
+  let confirmed = $state(false);
+  let busy = $state(false);
+  let message = $state('');
+  let error = $state('');
+  let installedUrl = $state('');
+  let selectedOption = $derived(inspection?.options.find(option => option.file === file));
+
+  function resetPlan() { preflight = null; confirmed = false; }
+
+  function inferPort(ports: string[]) {
+    const value = ports[0]?.split(':').at(-1)?.split('/')[0] ?? '';
+    return /^\d+$/.test(value) ? value : '';
+  }
+
+  function selectFile(value: string) {
+    file = value;
+    service = inspection?.options.find(option => option.file === value)?.services[0]?.name ?? '';
+    internalPort = inferPort(inspection?.options.find(option => option.file === value)?.services[0]?.ports ?? []);
+    resetPlan();
+  }
+
+  function selectService(value: string) {
+    service = value;
+    internalPort = inferPort(selectedOption?.services.find(option => option.name === value)?.ports ?? []);
+    resetPlan();
+  }
+
+  async function inspect() {
+    if (busy) return;
+    busy = true; error = ''; message = 'Inspecting repository...'; inspection = null; resetPlan();
+    try {
+      const result = await inspectGitHub(repository.trim());
+      inspection = result;
+      repository = result.repository;
+      appName = result.name.replace(/[-_]/g, ' ').replace(/\b\w/g, char => char.toUpperCase());
+      project = result.name.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+      if (project.length < 2) project = `app-${project}`;
+      selectFile(result.options[0]?.file ?? '');
+    } catch (cause) { error = errorText(cause, 'Repository inspection failed.'); }
+    finally { busy = false; message = ''; }
+  }
+
+  function request(): GitHubInstallRequest {
+    if (!inspection || !file || !service) throw new Error('Inspect a repository and select a service.');
+    const port = Number(internalPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Enter an internal HTTP port.');
+    const environment: Record<string, string> = {};
+    for (const entry of variables) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.key)) throw new Error(`Invalid variable name: ${entry.key}`);
+      environment[entry.key] = entry.value;
+    }
+    return { repository: inspection.repository, commit: inspection.commit, project: project.trim(),
+      app_name: appName.trim(), file, service, internal_port: port, environment };
+  }
+
+  async function verify() {
+    if (busy) return;
+    busy = true; error = ''; message = 'Checking Compose resources and host ports...'; resetPlan();
+    try { preflight = await preflightGitHub(request()); }
+    catch (cause) { error = errorText(cause, 'Compatibility check failed.'); }
+    finally { busy = false; message = ''; }
+  }
+
+  async function install() {
+    if (busy) return;
+    busy = true; error = '';
+    try {
+      if (!preflight || !confirmed) throw new Error('Review and confirm the compatibility plan.');
+      message = 'Building and starting the Compose project...';
+      const job = await deployGitHub({ ...request(), plan_hash: preflight.plan_hash });
+      let url = '';
+      for (let attempt = 0; attempt < 600; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        const status = await getGitHubJob(job.job_id);
+        if (status.state === 'error') throw new Error(status.error || 'Installation failed.');
+        if (status.state === 'done') { url = status.url ?? ''; break; }
+      }
+      if (!url) throw new Error('The build is still running. Check the installer on the host.');
+      installedUrl = url;
+      message = 'Adding the app to Muximux...';
+      await createApp(makeApp({ name: appName.trim(), url, order: apps.length, min_role: 'admin', proxy: true }));
+      await oncreated();
+      onclose();
+    } catch (cause) {
+      error = errorText(cause, 'Installation failed.');
+      if (installedUrl) error += ` The service is installed at ${installedUrl}; add it manually if needed.`;
+    } finally { busy = false; message = ''; }
+  }
+</script>
+
+<div class="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4">
+  <div class="bg-bg-surface border border-border rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="github-install-title">
+    <div class="flex items-center justify-between p-4 border-b border-border">
+      <h3 id="github-install-title" class="text-lg font-semibold text-text-primary">Install from GitHub</h3>
+      <button class="btn btn-ghost btn-icon" disabled={busy} aria-label="Close" onclick={onclose}>×</button>
+    </div>
+    <div class="p-4 space-y-4 text-sm text-text-primary">
+      <p class="text-text-muted">Only install repositories you trust. The installer runs their Compose file and can build their Dockerfile on the host.</p>
+      <div class="flex gap-2 items-end">
+        <label class="flex-1">GitHub repository URL
+          <input class="field" type="url" placeholder="https://github.com/owner/repository" bind:value={repository} oninput={() => { inspection = null; resetPlan(); }} />
+        </label>
+        <button class="btn btn-secondary" disabled={busy || !repository.trim()} onclick={inspect}>Inspect</button>
+      </div>
+      {#if inspection}
+        <p class="text-text-muted break-all">Pinned commit: {inspection.commit}</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label>Compose file
+            <select class="field" value={file} onchange={event => selectFile(event.currentTarget.value)}>
+              {#each inspection.options as option (option.file)}<option value={option.file}>{option.file}</option>{/each}
+            </select>
+          </label>
+          <label>Web service
+            <select class="field" value={service} onchange={event => selectService(event.currentTarget.value)}>
+              {#each selectedOption?.services ?? [] as option (option.name)}<option value={option.name}>{option.name}</option>{/each}
+            </select>
+          </label>
+          <label>Installation name <input class="field" bind:value={project} oninput={resetPlan} /></label>
+          <label>Internal HTTP port <input class="field" type="number" min="1" max="65535" bind:value={internalPort} oninput={resetPlan} /></label>
+          <label>App name in Muximux <input class="field" bind:value={appName} oninput={resetPlan} /></label>
+        </div>
+        <div class="border border-border rounded-lg p-3 space-y-1">
+          <strong>Services in this Compose file</strong>
+          {#each selectedOption?.services ?? [] as option (option.name)}
+            <p>{option.name} · {option.image} · ports: {option.ports.join(', ') || 'none'}</p>
+            {#each option.warnings as warning (warning)}<p class="text-warning">⚠ {warning}</p>{/each}
+          {/each}
+          {#if !internalPort}<p class="text-text-muted">No HTTP port was detected. Check the repository and enter the port the selected service listens on.</p>{/if}
+        </div>
+        <div class="space-y-2">
+          <div class="flex items-center justify-between"><strong>Environment variables</strong><button class="btn btn-secondary btn-sm" onclick={() => { variables = [...variables, { key: '', value: '' }]; resetPlan(); }}>Add variable</button></div>
+          {#each variables as variable, index (index)}
+            <div class="flex gap-2"><input class="field" aria-label={`Variable ${index + 1} name`} placeholder="NAME" bind:value={variable.key} oninput={resetPlan} /><input class="field" aria-label={`Variable ${index + 1} value`} placeholder="Value" bind:value={variable.value} oninput={resetPlan} /><button class="btn btn-secondary" aria-label={`Remove variable ${index + 1}`} onclick={() => { variables = variables.filter((_, i) => i !== index); resetPlan(); }}>×</button></div>
+          {/each}
+        </div>
+        <button class="btn btn-secondary" disabled={busy} onclick={verify}>Check compatibility</button>
+        {#if preflight}
+          <div class="border border-border rounded-lg p-3 space-y-1" role="status">
+            <strong>Plan</strong>
+            <p>Reserved Muximux port: {preflight.gateway_port}</p>
+            <p>{preflight.checks.join(' · ')}</p>
+            {#each preflight.changes as change (`${change.service}-${change.from}`)}<p>{change.service}: {change.from} → {change.to}</p>{/each}
+            {#if preflight.changes.length === 0}<p>No published port conflicts found.</p>{/if}
+          </div>
+          <label class="flex gap-2 items-start"><input type="checkbox" bind:checked={confirmed} /> I reviewed the plan and trust this repository.</label>
+          <button class="btn btn-primary" disabled={busy || !confirmed} onclick={install}>Install and add app</button>
+        {/if}
+      {/if}
+      {#if message}<p role="status">{message}</p>{/if}
+      {#if error}<p class="text-danger-text" role="alert">{error}</p>{/if}
+    </div>
+  </div>
+</div>
+
+<style>
+  .field { display: block; width: 100%; min-width: 0; margin-top: 0.3rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border-input); border-radius: 0.375rem; background: var(--bg-elevated); color: var(--text-primary); }
+</style>

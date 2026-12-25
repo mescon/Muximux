@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Optional Compose installer behind Muximux's admin-only Unix-socket proxy."""
+import http.server
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import socketserver
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yaml
+
+ROOT = Path(os.environ.get('MUXIMUX_INSTALL_ROOT', '/var/lib/muximux/github-apps'))
+SOCKET = Path(os.environ.get('MUXIMUX_INSTALL_SOCKET', '/run/muximux-installer/installer.sock'))
+# Docker host address reachable from the Muximux container. Set explicitly
+# when the container runs on a user-defined network.
+GATEWAY = os.environ.get('MUXIMUX_INSTALL_GATEWAY', '172.17.0.1')
+COMPOSE_NAMES = {'compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'}
+JOBS = {}
+LOCK = threading.Lock()
+
+
+class OverrideList(list):
+    """Compose's !override replaces upstream port lists instead of merging."""
+
+
+def represent_override(dumper, value):
+    return dumper.represent_sequence('!override', value)
+
+
+yaml.SafeDumper.add_representer(OverrideList, represent_override)
+
+
+def github_url(raw):
+    parsed = urlparse(raw.strip())
+    if parsed.scheme != 'https' or parsed.netloc.lower() != 'github.com' or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError('Use an HTTPS github.com repository URL.')
+    parts = parsed.path.strip('/').removesuffix('.git').split('/')
+    if len(parts) != 2 or any(not re.fullmatch(r'[A-Za-z0-9_.-]+', part) or part in {'.', '..'} for part in parts):
+        raise ValueError('Expected https://github.com/owner/repository.')
+    return f'https://github.com/{parts[0]}/{parts[1]}.git', parts[1]
+
+
+def run(args, cwd=None, timeout=90, env=None):
+    done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    if done.returncode:
+        raise RuntimeError((done.stderr or done.stdout or 'Command failed.')[-1600:].strip())
+    return done.stdout.strip()
+
+
+def clone(url, destination):
+    run(['git', '-c', 'protocol.file.allow=never', 'clone', '--depth', '1', '--single-branch', '--no-tags', url, str(destination)], timeout=90)
+    return run(['git', '-C', str(destination), 'rev-parse', 'HEAD'])
+
+
+def compose_files(repo):
+    return sorted(str(path.relative_to(repo)) for path in repo.rglob('*')
+                  if path.is_file() and path.name.lower() in COMPOSE_NAMES
+                  and len(path.relative_to(repo).parts) <= 3
+                  and path.resolve().is_relative_to(repo.resolve())
+                  and '.git' not in path.parts)
+
+
+def services_in(path):
+    try:
+        data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+    except (yaml.YAMLError, UnicodeError) as exc:
+        raise ValueError(f'Invalid Compose file: {exc}') from exc
+    if not isinstance(data, dict) or not isinstance(data.get('services'), dict):
+        raise ValueError('The file contains no Compose services.')
+    result = []
+    for name, service in data['services'].items():
+        if not isinstance(service, dict):
+            continue
+        ports = []
+        for port in service.get('ports') or []:
+            if isinstance(port, str):
+                ports.append(port)
+            elif isinstance(port, dict):
+                ports.append(f"{port.get('published', 'auto')}:{port.get('target', '?')}")
+        mounts = [str(mount) for mount in (service.get('volumes') or [])]
+        warnings = []
+        if service.get('privileged'):
+            warnings.append('Privileged host access')
+        if service.get('network_mode') == 'host':
+            warnings.append('Uses host networking')
+        if service.get('devices'):
+            warnings.append('Physical device access')
+        if service.get('cap_add'):
+            warnings.append('Additional Linux capabilities')
+        if any('/var/run/docker.sock' in mount for mount in mounts):
+            warnings.append('Docker socket access')
+        result.append({'name': name, 'image': str(service.get('image', 'build local')),
+                       'ports': ports, 'build': bool(service.get('build')),
+                       'volumes': mounts, 'warnings': warnings})
+    return result
+
+
+def inspect(body):
+    url, name = github_url(str(body.get('repository', '')))
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.preview-', dir=ROOT) as tmp:
+        repo = Path(tmp) / 'repo'
+        commit = clone(url, repo)
+        files = compose_files(repo)
+        dockerfile = (repo / 'Dockerfile').is_file() and (repo / 'Dockerfile').resolve().is_relative_to(repo.resolve())
+        if not files and not dockerfile:
+            raise ValueError('No Compose file or root Dockerfile was found.')
+        options = [{'file': f, 'services': services_in(repo / f)} for f in files]
+        if dockerfile:
+            options.append({'file': 'Dockerfile', 'services': [{'name': 'app', 'image': 'build local', 'ports': [], 'build': True, 'volumes': [], 'warnings': []}]})
+        return {'repository': url, 'name': name, 'commit': commit, 'options': options}
+
+
+def validate_env(raw):
+    if not isinstance(raw, dict) or len(raw) > 80:
+        raise ValueError('Invalid environment variables.')
+    for key, value in raw.items():
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key) or not isinstance(value, str) or '\n' in value or '\r' in value:
+            raise ValueError('An environment variable is invalid.')
+    return raw
+
+
+def request_details(body):
+    url, _ = github_url(str(body.get('repository', '')))
+    project = str(body.get('project', '')).strip().lower()
+    if not re.fullmatch(r'[a-z][a-z0-9-]{1,48}', project):
+        raise ValueError('Invalid installation name.')
+    commit = str(body.get('commit', ''))
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('Inspect the repository again.')
+    selected = str(body.get('file', ''))
+    service = str(body.get('service', ''))
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', service):
+        raise ValueError('Invalid service name.')
+    app_name = str(body.get('app_name', '')).strip()
+    if not app_name or len(app_name) > 80 or any(ord(char) < 32 for char in app_name):
+        raise ValueError('Invalid app name.')
+    try:
+        internal_port = int(body.get('internal_port', 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Enter a valid internal HTTP port.') from exc
+    if not 1 <= internal_port <= 65535:
+        raise ValueError('Enter a valid internal HTTP port.')
+    return {'repository': url, 'project': project, 'commit': commit, 'file': selected,
+            'service': service, 'app_name': app_name, 'internal_port': internal_port,
+            'environment': validate_env(body.get('environment', {}))}
+
+
+def prepare_repo(repo, details):
+    selected, service = details['file'], details['service']
+    if selected == 'Dockerfile':
+        dockerfile = repo / 'Dockerfile'
+        if not dockerfile.is_file() or not dockerfile.resolve().is_relative_to(repo.resolve()) or service != 'app':
+            raise ValueError('Dockerfile not found or invalid service.')
+        compose = 'compose.muximux.generated.yaml'
+        data = {'services': {'app': {'build': '.', 'restart': 'unless-stopped'}}}
+        (repo / compose).write_text(yaml.safe_dump(data), encoding='utf-8')
+    else:
+        if selected not in compose_files(repo) or service not in {item['name'] for item in services_in(repo / selected)}:
+            raise ValueError('Compose file or service not found.')
+        compose = selected
+    if details['environment']:
+        lines = [f"{key}={value}" for key, value in details['environment'].items()]
+        env_path = repo / '.env'
+        env_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        env_path.chmod(0o600)
+    return compose
+
+
+def docker_bindings():
+    ids = run(['docker', 'ps', '-q'], timeout=20).splitlines()
+    if not ids:
+        return []
+    containers = json.loads(run(['docker', 'inspect', *ids], timeout=30))
+    bindings = []
+    for container in containers:
+        for container_port, published in (container.get('HostConfig', {}).get('PortBindings') or {}).items():
+            protocol = container_port.split('/')[-1]
+            for entry in published or []:
+                if str(entry.get('HostPort', '')).isdigit():
+                    bindings.append((entry.get('HostIp') or '0.0.0.0', int(entry['HostPort']), protocol))
+    return bindings
+
+
+def overlaps(left, right):
+    return left == right or left in {'', '0.0.0.0', '::'} or right in {'', '0.0.0.0', '::'}
+
+
+def available(host, port, protocol, bindings, reserved):
+    if any(p == port and proto == protocol and overlaps(host, ip) for ip, p, proto in bindings + reserved):
+        return False
+    family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    kind = socket.SOCK_DGRAM if protocol == 'udp' else socket.SOCK_STREAM
+    with socket.socket(family, kind) as sock:
+        try:
+            sock.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def next_port(host, protocol, start, stop, bindings, reserved):
+    for port in range(start, stop):
+        if available(host, port, protocol, bindings, reserved):
+            return port
+    raise RuntimeError('No free host port is available for this deployment.')
+
+
+def check_external(config):
+    for kind, command in (('networks', 'network'), ('volumes', 'volume')):
+        for key, item in (config.get(kind) or {}).items():
+            if isinstance(item, dict) and item.get('external'):
+                name = item.get('name') or key
+                try:
+                    run(['docker', command, 'inspect', name], timeout=15)
+                except RuntimeError as exc:
+                    raise ValueError(f'External {kind[:-1]} "{name}" does not exist on this host.') from exc
+    existing = set(run(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=20).splitlines())
+    for service, item in (config.get('services') or {}).items():
+        container_name = item.get('container_name') if isinstance(item, dict) else None
+        if container_name in existing:
+            raise ValueError(f'Container name "{container_name}" for {service} is already in use.')
+
+
+def build_plan(repo, details, compose):
+    base = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose]
+    config = json.loads(run(base + ['config', '--format', 'json'], cwd=repo, timeout=60))
+    services = config.get('services') or {}
+    selected = details['service']
+    if selected not in services:
+        raise ValueError('The selected service is not active in this Compose configuration.')
+    if services[selected].get('network_mode') == 'host':
+        raise ValueError('The selected service uses host networking and cannot be connected through an isolated port.')
+    check_external(config)
+    bindings = docker_bindings()
+    reserved = [(GATEWAY, int(p.name.removeprefix('.mux-port-')), 'tcp')
+                for p in ROOT.glob('*/.mux-port-*') if p.name.removeprefix('.mux-port-').isdigit()]
+    gateway_port = next_port(GATEWAY, 'tcp', 18000, 19000, bindings, reserved)
+    reserved.append((GATEWAY, gateway_port, 'tcp'))
+    override = {'services': {}}
+    changes = []
+    for service, item in services.items():
+        ports = [dict(entry) for entry in (item.get('ports') or [])]
+        changed = False
+        for entry in ports:
+            published = entry.get('published')
+            if published in (None, ''):
+                continue
+            if not str(published).isdigit():
+                raise ValueError(f'Published port "{published}" for {service} needs manual configuration.')
+            host = entry.get('host_ip') or '0.0.0.0'
+            protocol = entry.get('protocol') or 'tcp'
+            port = int(published)
+            if not available(host, port, protocol, bindings, reserved):
+                replacement = next_port(host, protocol, 20000, 30000, bindings, reserved)
+                entry['published'] = str(replacement)
+                changes.append({'service': service, 'from': f'{host}:{port}/{protocol}',
+                                'to': f'{host}:{replacement}/{protocol}'})
+                port = replacement
+                changed = True
+            reserved.append((host, port, protocol))
+        if service == selected:
+            ports.append({'target': details['internal_port'], 'published': str(gateway_port),
+                          'host_ip': GATEWAY, 'protocol': 'tcp'})
+            changed = True
+        if changed:
+            override['services'][service] = {'ports': OverrideList(ports)}
+    digest_data = {key: details[key] for key in ('repository', 'project', 'commit', 'file', 'service', 'internal_port', 'environment')}
+    digest_data.update({'gateway_port': gateway_port, 'changes': changes})
+    plan_hash = hashlib.sha256(json.dumps(digest_data, sort_keys=True).encode()).hexdigest()
+    return {'plan_hash': plan_hash, 'gateway_port': gateway_port, 'changes': changes,
+            'checks': ['Valid Compose', 'External resources found', 'Ports checked'],
+            'override': override}
+
+
+def preflight(body):
+    details = request_details(body)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if (ROOT / details['project']).exists():
+        raise ValueError('An installation with this name already exists.')
+    with tempfile.TemporaryDirectory(prefix='.preflight-', dir=ROOT) as tmp:
+        repo = Path(tmp) / 'repo'
+        if clone(details['repository'], repo) != details['commit']:
+            raise ValueError('The repository changed since inspection. Inspect it again.')
+        compose = prepare_repo(repo, details)
+        plan = build_plan(repo, details, compose)
+        return {key: value for key, value in plan.items() if key != 'override'}
+
+
+def deploy_worker(job_id, body):
+    staging = ROOT / f'.install-{job_id}'
+    try:
+        details = request_details(body)
+        if not re.fullmatch(r'[0-9a-f]{64}', str(body.get('plan_hash', ''))):
+            raise ValueError('Run the compatibility check before deployment.')
+        ROOT.mkdir(parents=True, exist_ok=True)
+        destination = ROOT / details['project']
+        if destination.exists():
+            raise ValueError('An installation with this name already exists.')
+        if clone(details['repository'], staging) != details['commit']:
+            raise ValueError('The repository changed since inspection. Inspect it again.')
+        compose = prepare_repo(staging, details)
+        with LOCK:
+            plan = build_plan(staging, details, compose)
+            if plan['plan_hash'] != body['plan_hash']:
+                raise ValueError('Host port availability changed. Run the compatibility check again.')
+            port = plan['gateway_port']
+            (staging / f'.mux-port-{port}').touch()
+            staging.rename(destination)
+        (destination / 'compose.muximux.yaml').write_text(yaml.safe_dump(plan['override']), encoding='utf-8')
+        (destination / '.muximux.json').write_text(json.dumps({'app_name': details['app_name'], 'service': details['service']}) + '\n', encoding='utf-8')
+        cmd = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose, '-f', 'compose.muximux.yaml']
+        run(cmd + ['config', '--quiet'], cwd=destination, timeout=45)
+        run(cmd + ['up', '-d', '--build'], cwd=destination, timeout=1800)
+        result = {'state': 'done', 'url': f'http://{GATEWAY}:{port}', 'project': details['project'],
+                  'service': details['service'], 'repository': details['repository'], 'commit': details['commit'],
+                  'changes': plan['changes']}
+        with LOCK:
+            JOBS[job_id] = result
+    except Exception as exc:
+        with LOCK:
+            JOBS[job_id] = {'state': 'error', 'error': str(exc)[:1600]}
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == '/health':
+            return self.reply(200, {'ok': True})
+        match = re.fullmatch(r'/jobs/([0-9a-f]{32})', self.path)
+        if match:
+            with LOCK:
+                job = JOBS.get(match.group(1))
+            return self.reply(200 if job else 404, job or {'error': 'Job not found.'})
+        self.reply(404, {'error': 'Not found.'})
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if size < 1 or size > 20000:
+                raise ValueError('Invalid request.')
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise ValueError('Invalid request.')
+            if self.path == '/inspect':
+                return self.reply(200, inspect(body))
+            if self.path == '/preflight':
+                return self.reply(200, preflight(body))
+            if self.path == '/deploy':
+                job_id = uuid.uuid4().hex
+                with LOCK:
+                    JOBS[job_id] = {'state': 'running'}
+                threading.Thread(target=deploy_worker, args=(job_id, body), daemon=True).start()
+                return self.reply(202, {'job_id': job_id})
+            self.reply(404, {'error': 'Not found.'})
+        except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            self.reply(400, {'error': str(exc)[:1600]})
+        except Exception:
+            self.reply(500, {'error': 'Repository inspection failed.'})
+
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+if __name__ == '__main__':
+    SOCKET.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if SOCKET.exists():
+        SOCKET.unlink()
+    with UnixServer(str(SOCKET), Handler) as server:
+        SOCKET.chmod(0o600)
+        server.serve_forever()

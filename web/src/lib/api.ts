@@ -275,6 +275,36 @@ export async function createApp(app: Partial<App>): Promise<App> {
   return postJSON<Partial<App>, App>('/apps', app);
 }
 
+export type GitHubService = { name: string; image: string; ports: string[]; build: boolean; volumes: string[]; warnings: string[] };
+export type GitHubOption = { file: string; services: GitHubService[] };
+export type GitHubInspection = { repository: string; name: string; commit: string; options: GitHubOption[] };
+export type GitHubInstallRequest = {
+  repository: string; commit: string; project: string; file: string; service: string; app_name: string;
+  internal_port: number; environment: Record<string, string>;
+};
+export type GitHubPreflight = {
+  plan_hash: string; gateway_port: number; checks: string[];
+  changes: { service: string; from: string; to: string }[];
+};
+export type GitHubDeployRequest = GitHubInstallRequest & { plan_hash: string };
+export type GitHubJob = { state: 'running' | 'done' | 'error'; url?: string; project?: string; error?: string };
+
+export async function inspectGitHub(repository: string): Promise<GitHubInspection> {
+  return postJSON<{ repository: string }, GitHubInspection>('/github-install/inspect', { repository });
+}
+
+export async function preflightGitHub(data: GitHubInstallRequest): Promise<GitHubPreflight> {
+  return postJSON<GitHubInstallRequest, GitHubPreflight>('/github-install/preflight', data);
+}
+
+export async function deployGitHub(data: GitHubDeployRequest): Promise<{ job_id: string }> {
+  return postJSON<GitHubDeployRequest, { job_id: string }>('/github-install/deploy', data);
+}
+
+export async function getGitHubJob(jobId: string): Promise<GitHubJob> {
+  return fetchJSON<GitHubJob>(`/github-install/jobs/${encodeURIComponent(jobId)}`);
+}
+
 // Full replace: fields the payload omits are cleared on the server.
 export async function updateApp(name: string, app: App): Promise<App> {
   return putJSON<App, App>(`/app/${encodeURIComponent(name)}`, app);

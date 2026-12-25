@@ -1,0 +1,65 @@
+# Optional GitHub Compose installer
+
+This helper lets a Muximux administrator inspect a public GitHub repository,
+review its Compose services, run a compatibility check, and deploy it from
+Settings → Apps → Add application. Muximux has no Docker socket access for
+this feature. A separate process on the Docker host owns the deployment and
+accepts requests through a private Unix socket. The feature is absent from
+the UI unless that socket is configured and healthy.
+
+**Security:** Installing a repository runs its Compose file and may build
+arbitrary Dockerfiles. Use this only with repositories you trust. The
+compatibility check is not a security audit. The helper must be reachable
+only by the Muximux process; never expose its socket to other containers or
+make it writable by untrusted users.
+
+## Requirements
+
+- Linux Docker host with Git, Python 3.9+, PyYAML, and Docker Compose v2
+  supporting the Compose `!override` tag.
+- A dedicated user with access to the Docker daemon and a data directory
+  with sufficient space for Git checkouts, images, and volumes.
+- Muximux must be able to connect to the helper's Unix socket. If Muximux
+  runs in Docker, mount the private socket directory into the container and
+  configure matching UID/GID access. Do **not** mount `docker.sock` into
+  Muximux.
+- An IP address of the Docker host that is reachable from the Muximux
+  container. Set `MUXIMUX_INSTALL_GATEWAY` to that address; the default
+  `172.17.0.1` only works for some Docker networks.
+
+For example, on the host:
+
+```sh
+python3 -m pip install PyYAML
+export MUXIMUX_INSTALL_ROOT=/srv/muximux/github-apps
+export MUXIMUX_INSTALL_SOCKET=/run/muximux-installer/installer.sock
+export MUXIMUX_INSTALL_GATEWAY=172.17.0.1
+python3 installer.py
+```
+
+The socket directory is created with mode `0700`; the socket is `0600`.
+Run this process under a service manager for restart on boot. Give Muximux
+the same `MUXIMUX_INSTALL_SOCKET` path. In Docker, bind mount the *directory*
+at that path so the socket remains available after helper restarts.
+
+The installer uses port range `18000–18999` on the gateway for the selected
+web service, and `20000–29999` for replacements of conflicting published
+ports. Adjust host firewall policy as needed. These ranges are currently
+fixed in `installer.py`.
+
+## Behavior and limits
+
+1. Inspection accepts only `https://github.com/owner/repository` and pins
+   the current Git commit. It finds Compose files within three directory
+   levels or a root Dockerfile.
+2. Preflight renders Compose, checks external networks and volumes,
+   container names, Docker published ports, and host port availability.
+   Conflicting published ports are proposed on free ports. It does not
+   silently rewrite application URLs, callbacks, volume paths, or secrets.
+3. Deployment rechecks the pinned commit and port plan. The administrator
+   must confirm the proposed changes. The result is added as an admin-only
+   Muximux app.
+
+If the process deploys successfully but creating the dashboard entry fails,
+the UI reports the service URL so an administrator can add it manually.
+The helper does not uninstall or update deployed projects yet.
