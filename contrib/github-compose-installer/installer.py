@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Optional Compose installer behind Muximux's admin-only Unix-socket proxy."""
 import http.server
+import http.client
 import hashlib
 import json
 import os
@@ -296,6 +297,30 @@ def preflight(body):
         return {key: value for key, value in plan.items() if key != 'override'}
 
 
+def web_ui_warning(port):
+    """A JSON API at / is not a suitable default iframe destination."""
+    for _ in range(6):
+        try:
+            connection = http.client.HTTPConnection(GATEWAY, port, timeout=3)
+            connection.request('GET', '/', headers={'Accept': 'text/html'})
+            response = connection.getresponse()
+            content_type = response.getheader('Content-Type', '').lower()
+            status = response.status
+            location = response.getheader('Location', '')
+            connection.close()
+            if status >= 500:
+                time.sleep(2)
+                continue
+            if 'application/json' in content_type or '+json' in content_type:
+                return 'The selected internal port serves JSON rather than a web page. Choose the web UI port in the repository and update the gateway mapping before adding this app.'
+            if 'text/html' in content_type or 'application/xhtml+xml' in content_type or (300 <= status < 400 and location):
+                return ''
+            return f'The selected port responded with HTTP {status} ({content_type or "unknown content type"}), not an HTML web UI. Check the internal port before adding this app.'
+        except (OSError, TimeoutError, http.client.HTTPException):
+            time.sleep(2)
+    return 'The selected web UI did not respond after deployment. Check the internal HTTP port before adding this app.'
+
+
 def deploy_worker(job_id, body):
     staging = ROOT / f'.install-{job_id}'
     try:
@@ -321,7 +346,8 @@ def deploy_worker(job_id, body):
         cmd = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose, '-f', 'compose.muximux.yaml']
         run(cmd + ['config', '--quiet'], cwd=destination, timeout=45)
         run(cmd + ['up', '-d', '--build'], cwd=destination, timeout=1800)
-        result = {'state': 'done', 'url': f'http://{GATEWAY}:{port}', 'project': details['project'],
+        url = f'http://{GATEWAY}:{port}'
+        result = {'state': 'done', 'url': url, 'warning': web_ui_warning(port), 'project': details['project'],
                   'service': details['service'], 'repository': details['repository'], 'commit': details['commit'],
                   'changes': plan['changes']}
         with LOCK:

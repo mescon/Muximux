@@ -3,7 +3,7 @@ import importlib.util
 import socketserver
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # Windows has no UnixStreamServer; tests exercise only the pure planning code.
 if not hasattr(socketserver, 'UnixStreamServer'):
@@ -42,6 +42,21 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(plan['changes'][0]['to'], '0.0.0.0:20000/tcp')
         ports = plan['override']['services']['web']['ports']
         self.assertEqual([entry['published'] for entry in ports], ['20000', '18000'])
+
+    def test_json_endpoint_is_not_accepted_as_web_ui(self):
+        response = MagicMock()
+        response.status = 200
+        response.getheader.return_value = 'application/json; charset=utf-8'
+        connection = MagicMock()
+        connection.getresponse.return_value = response
+        with patch.object(installer.http.client, 'HTTPConnection', return_value=connection):
+            self.assertIn('serves JSON', installer.web_ui_warning(18000))
+        response.getheader.return_value = 'text/html; charset=utf-8'
+        with patch.object(installer.http.client, 'HTTPConnection', return_value=connection):
+            self.assertEqual(installer.web_ui_warning(18000), '')
+        response.getheader.return_value = 'text/plain'
+        with patch.object(installer.http.client, 'HTTPConnection', return_value=connection):
+            self.assertIn('not an HTML web UI', installer.web_ui_warning(18000))
 
 
 if __name__ == '__main__':

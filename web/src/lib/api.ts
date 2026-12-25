@@ -287,7 +287,7 @@ export type GitHubPreflight = {
   changes: { service: string; from: string; to: string }[];
 };
 export type GitHubDeployRequest = GitHubInstallRequest & { plan_hash: string };
-export type GitHubJob = { state: 'running' | 'done' | 'error'; url?: string; project?: string; error?: string };
+export type GitHubJob = { state: 'running' | 'done' | 'error'; url?: string; project?: string; error?: string; warning?: string };
 
 export async function inspectGitHub(repository: string): Promise<GitHubInspection> {
   return postJSON<{ repository: string }, GitHubInspection>('/github-install/inspect', { repository });

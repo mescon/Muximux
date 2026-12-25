@@ -57,7 +57,11 @@ fixed in `installer.py`.
    Conflicting published ports are proposed on free ports. It does not
    silently rewrite application URLs, callbacks, volume paths, or secrets.
 3. Deployment rechecks the pinned commit and port plan. The administrator
-   must confirm the proposed changes. The result is added as an admin-only
+   must confirm the proposed changes. When the selected service publishes
+   multiple ports, the UI requires an explicit internal port rather than
+   assuming the first is the web UI. After deployment, the helper performs
+   a GET on the selected port and refuses to add an endpoint that serves
+   JSON to the dashboard. A verified result is added as an admin-only
    Muximux app.
 
 If the process deploys successfully but creating the dashboard entry fails,

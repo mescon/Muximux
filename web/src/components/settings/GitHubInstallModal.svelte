@@ -28,6 +28,8 @@
   function resetPlan() { preflight = null; confirmed = false; }
 
   function inferPort(ports: string[]) {
+    // A multi-port service may publish an API and a separate web UI.
+    if (ports.length !== 1) return '';
     const value = ports[0]?.split(':').at(-1)?.split('/')[0] ?? '';
     return /^\d+$/.test(value) ? value : '';
   }
@@ -93,7 +95,12 @@
         await new Promise(resolve => setTimeout(resolve, 3000));
         const status = await getGitHubJob(job.job_id);
         if (status.state === 'error') throw new Error(status.error || 'Installation failed.');
-        if (status.state === 'done') { url = status.url ?? ''; break; }
+        if (status.state === 'done') {
+          url = status.url ?? '';
+          installedUrl = url;
+          if (status.warning) throw new Error(status.warning);
+          break;
+        }
       }
       if (!url) throw new Error('The build is still running. Check the installer on the host.');
       installedUrl = url;
@@ -103,7 +110,7 @@
       onclose();
     } catch (cause) {
       error = errorText(cause, 'Installation failed.');
-      if (installedUrl) error += ` The service is installed at ${installedUrl}; add it manually if needed.`;
+      if (installedUrl) error += ` The project remains installed at ${installedUrl}; correct the mapping before adding it to Muximux.`;
     } finally { busy = false; message = ''; }
   }
 </script>
@@ -145,7 +152,7 @@
             <p>{option.name} · {option.image} · ports: {option.ports.join(', ') || 'none'}</p>
             {#each option.warnings as warning (warning)}<p class="text-warning">⚠ {warning}</p>{/each}
           {/each}
-          {#if !internalPort}<p class="text-text-muted">No HTTP port was detected. Check the repository and enter the port the selected service listens on.</p>{/if}
+          {#if !internalPort}<p class="text-text-muted">Enter the internal port serving the HTML web UI. Multiple ports may include an API endpoint that cannot be displayed in Muximux.</p>{/if}
         </div>
         <div class="space-y-2">
           <div class="flex items-center justify-between"><strong>Environment variables</strong><button class="btn btn-secondary btn-sm" onclick={() => { variables = [...variables, { key: '', value: '' }]; resetPlan(); }}>Add variable</button></div>
