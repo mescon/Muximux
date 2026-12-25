@@ -104,6 +104,8 @@ def services_in(path, repo=None):
         for port in service.get('ports') or []:
             if isinstance(port, str):
                 ports.append(port)
+            elif isinstance(port, int):
+                ports.append(str(port))
             elif isinstance(port, dict):
                 protocol = port.get('protocol', 'tcp')
                 ports.append(f"{port.get('published', 'auto')}:{port.get('target', '?')}/{protocol}")

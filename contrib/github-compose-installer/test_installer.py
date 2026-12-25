@@ -22,9 +22,9 @@ class InstallerTests(unittest.TestCase):
             (repo / 'frontend').mkdir()
             (repo / 'frontend' / 'Dockerfile').write_text('FROM nginx\nEXPOSE 5173 3000/tcp 9999/udp\n')
             compose = repo / 'compose.yaml'
-            compose.write_text('services:\n  web:\n    build: ./frontend\n    ports:\n      - "8080:3000"\n      - target: 8787\n        published: 8787\n        protocol: udp\n    expose:\n      - "9000"\n')
+            compose.write_text('services:\n  web:\n    build: ./frontend\n    ports:\n      - "8080:3000"\n      - 7000\n      - target: 8787\n        published: 8787\n        protocol: udp\n    expose:\n      - "9000"\n')
             service = installer.services_in(compose, repo)[0]
-            self.assertEqual(service['ports'], ['8080:3000', '8787:8787/udp', '9000', '5173/tcp', '3000/tcp'])
+            self.assertEqual(service['ports'], ['8080:3000', '7000', '8787:8787/udp', '9000', '5173/tcp', '3000/tcp'])
             self.assertEqual(installer.exposed_ports(repo / 'frontend' / 'Dockerfile'), ['5173/tcp', '3000/tcp'])
 
     def test_github_url_rejects_other_hosts_and_extra_paths(self):
