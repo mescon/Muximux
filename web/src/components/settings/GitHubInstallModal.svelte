@@ -53,6 +53,12 @@
     internalPort = candidates.length === 1 ? candidates[0] : '';
   }
 
+  function generateSecret(index: number) {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    variables[index].value = btoa(String.fromCharCode(...bytes));
+    resetPlan();
+  }
+
   function selectFile(value: string) {
     const priorValues = new Map(variables.map(item => [item.key, item.value]));
     file = value;
@@ -245,7 +251,7 @@
           {#if selectedOption?.env_files?.length}<p class="text-text-muted">Compose environment files: {selectedOption.env_files.join(', ')}. Entered values are written there before installation.</p>{/if}
           {#if variables.some(item => item.required && !item.configured)}<p class="text-warning">Fill required variables before checking compatibility.</p>{/if}
           {#each variables as variable, index (index)}
-            <div class="flex gap-2"><input class="field" aria-label={`Variable ${index + 1} name`} placeholder="NAME" bind:value={variable.key} readonly={!!selectedOption?.variables?.some(item => item.key === variable.key)} oninput={resetPlan} /><input class="field" type={variable.secret ? 'password' : 'text'} aria-label={`Value of ${variable.key || `variable ${index + 1}`}`} placeholder={variable.configured ? 'Already set (optional override)' : variable.required ? 'Required' : 'Value'} bind:value={variable.value} oninput={resetPlan} /><button class="btn btn-secondary" aria-label={`Remove variable ${index + 1}`} onclick={() => { variables = variables.filter((_, i) => i !== index); resetPlan(); }}>×</button></div>
+            <div class="flex gap-2"><input class="field" aria-label={`Variable ${index + 1} name`} placeholder="NAME" bind:value={variable.key} readonly={!!selectedOption?.variables?.some(item => item.key === variable.key)} oninput={resetPlan} /><input class="field" type={variable.secret ? 'password' : 'text'} aria-label={`Value of ${variable.key || `variable ${index + 1}`}`} placeholder={variable.configured ? 'Already set (optional override)' : variable.required ? 'Required' : 'Value'} bind:value={variable.value} oninput={resetPlan} />{#if /SECRET_KEY$/i.test(variable.key)}<button class="btn btn-secondary" onclick={() => generateSecret(index)}>Generate key</button>{/if}<button class="btn btn-secondary" aria-label={`Remove variable ${index + 1}`} onclick={() => { variables = variables.filter((_, i) => i !== index); resetPlan(); }}>×</button></div>
             {#if variable.hint}<p class="text-text-muted">{variable.key}: {variable.hint}</p>{/if}
           {/each}
         </div>

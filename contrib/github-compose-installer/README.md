@@ -60,6 +60,7 @@ fixed in `installer.py`.
    Values are written to the project `.env`, the Compose directory `.env`,
    and any in-repository `env_file` paths declared by the selected Compose
    file. Existing entries are preserved, and generated files use mode `0600`.
+   Secret key fields can generate a random 32-byte value in the browser.
    Values are never returned in the inspection response.
 2. Preflight renders Compose, checks external networks and volumes,
    container names, Docker published ports, and host port availability.
