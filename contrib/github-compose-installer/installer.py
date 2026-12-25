@@ -71,7 +71,25 @@ def compose_files(repo):
                   and '.git' not in path.parts)
 
 
-def services_in(path):
+def exposed_ports(dockerfile):
+    """Read numeric TCP EXPOSE hints without executing Dockerfile instructions."""
+    try:
+        source = dockerfile.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return []
+    ports = []
+    for line in source.splitlines():
+        match = re.match(r'^\s*EXPOSE\s+(.+?)(?:\s*#.*)?$', line, re.IGNORECASE)
+        if not match:
+            continue
+        for token in match.group(1).split():
+            number, _, protocol = token.partition('/')
+            if number.isdigit() and 1 <= int(number) <= 65535 and protocol.lower() in ('', 'tcp'):
+                ports.append(f'{number}/tcp')
+    return list(dict.fromkeys(ports))
+
+
+def services_in(path, repo=None):
     try:
         data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
     except (yaml.YAMLError, UnicodeError) as exc:
@@ -87,7 +105,20 @@ def services_in(path):
             if isinstance(port, str):
                 ports.append(port)
             elif isinstance(port, dict):
-                ports.append(f"{port.get('published', 'auto')}:{port.get('target', '?')}")
+                protocol = port.get('protocol', 'tcp')
+                ports.append(f"{port.get('published', 'auto')}:{port.get('target', '?')}/{protocol}")
+        for port in service.get('expose') or []:
+            if isinstance(port, (str, int)):
+                ports.append(str(port))
+        build = service.get('build')
+        if build and repo:
+            context = build if isinstance(build, str) else build.get('context', '.') if isinstance(build, dict) else None
+            filename = build.get('dockerfile', 'Dockerfile') if isinstance(build, dict) else 'Dockerfile'
+            if isinstance(context, str) and isinstance(filename, str):
+                dockerfile = (path.parent / context / filename).resolve()
+                if dockerfile.is_file() and dockerfile.is_relative_to(repo.resolve()):
+                    ports.extend(exposed_ports(dockerfile))
+        ports = list(dict.fromkeys(ports))
         mounts = [str(mount) for mount in (service.get('volumes') or [])]
         warnings = []
         if service.get('privileged'):
@@ -116,9 +147,9 @@ def inspect(body):
         dockerfile = (repo / 'Dockerfile').is_file() and (repo / 'Dockerfile').resolve().is_relative_to(repo.resolve())
         if not files and not dockerfile:
             raise ValueError('No Compose file or root Dockerfile was found.')
-        options = [{'file': f, 'services': services_in(repo / f)} for f in files]
+        options = [{'file': f, 'services': services_in(repo / f, repo)} for f in files]
         if dockerfile:
-            options.append({'file': 'Dockerfile', 'services': [{'name': 'app', 'image': 'build local', 'ports': [], 'build': True, 'volumes': [], 'warnings': []}]})
+            options.append({'file': 'Dockerfile', 'services': [{'name': 'app', 'image': 'build local', 'ports': exposed_ports(repo / 'Dockerfile'), 'build': True, 'volumes': [], 'warnings': []}]})
         return {'repository': url, 'name': name, 'commit': commit, 'options': options}
 
 
@@ -167,7 +198,7 @@ def prepare_repo(repo, details):
         data = {'services': {'app': {'build': '.', 'restart': 'unless-stopped'}}}
         (repo / compose).write_text(yaml.safe_dump(data), encoding='utf-8')
     else:
-        if selected not in compose_files(repo) or service not in {item['name'] for item in services_in(repo / selected)}:
+        if selected not in compose_files(repo) or service not in {item['name'] for item in services_in(repo / selected, repo)}:
             raise ValueError('Compose file or service not found.')
         compose = selected
     if details['environment']:

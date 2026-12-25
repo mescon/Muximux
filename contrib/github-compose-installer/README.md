@@ -51,7 +51,10 @@ fixed in `installer.py`.
 
 1. Inspection accepts only `https://github.com/owner/repository` and pins
    the current Git commit. It finds Compose files within three directory
-   levels or a root Dockerfile.
+   levels or a root Dockerfile. It suggests numeric TCP ports declared in
+   Compose `ports`/`expose` or a local Dockerfile `EXPOSE`. With one candidate
+   the UI fills it in; with several, the administrator chooses. If none is
+   declared, the administrator can enter a port from the app documentation.
 2. Preflight renders Compose, checks external networks and volumes,
    container names, Docker published ports, and host port availability.
    Conflicting published ports are proposed on free ports. It does not

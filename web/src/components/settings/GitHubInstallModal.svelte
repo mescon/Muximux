@@ -16,6 +16,7 @@
   let project = $state('');
   let appName = $state('');
   let internalPort = $state('');
+  let manualPort = $state(false);
   let variables = $state<{ key: string; value: string }[]>([]);
   let preflight = $state<GitHubPreflight | null>(null);
   let confirmed = $state(false);
@@ -27,27 +28,41 @@
   let confirmUninstallExisting = $state(false);
   let reinstallApp = $state<App | null>(null);
   let selectedOption = $derived(inspection?.options.find(option => option.file === file));
+  let selectedServiceInfo = $derived(selectedOption?.services.find(option => option.name === service));
+  let portOptions = $derived(portCandidates(selectedServiceInfo?.ports ?? []));
   let existingInstallation = $derived(installations.find(item => item.project === project));
 
   function resetPlan() { preflight = null; confirmed = false; }
 
-  function inferPort(ports: string[]) {
-    // A multi-port service may publish an API and a separate web UI.
-    if (ports.length !== 1) return '';
-    const value = ports[0]?.split(':').at(-1)?.split('/')[0] ?? '';
-    return /^\d+$/.test(value) ? value : '';
+  function portCandidates(ports: string[]) {
+    const candidates: string[] = [];
+    for (const port of ports) {
+      const target = port.trim().split(':').at(-1) ?? '';
+      const match = target.match(/^(\d+)(?:\/(tcp|udp))?$/i);
+      if (!match || match[2]?.toLowerCase() === 'udp') continue;
+      const number = Number(match[1]);
+      if (number >= 1 && number <= 65535 && !candidates.includes(match[1])) candidates.push(match[1]);
+    }
+    return candidates;
+  }
+
+  function suggestPort(ports: string[]) {
+    const candidates = portCandidates(ports);
+    manualPort = candidates.length === 0;
+    // Multiple ports may include an API, metrics endpoint, or web UI.
+    internalPort = candidates.length === 1 ? candidates[0] : '';
   }
 
   function selectFile(value: string) {
     file = value;
     service = inspection?.options.find(option => option.file === value)?.services[0]?.name ?? '';
-    internalPort = inferPort(inspection?.options.find(option => option.file === value)?.services[0]?.ports ?? []);
+    suggestPort(inspection?.options.find(option => option.file === value)?.services[0]?.ports ?? []);
     resetPlan();
   }
 
   function selectService(value: string) {
     service = value;
-    internalPort = inferPort(selectedOption?.services.find(option => option.name === value)?.ports ?? []);
+    suggestPort(selectedOption?.services.find(option => option.name === value)?.ports ?? []);
     resetPlan();
   }
 
@@ -70,7 +85,7 @@
   function request(): GitHubInstallRequest {
     if (!inspection || !file || !service) throw new Error('Inspect a repository and select a service.');
     const port = Number(internalPort);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Enter an internal HTTP port.');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(portOptions.length > 1 ? 'Choose the HTTP port used by the web UI.' : 'Enter an internal HTTP port.');
     const environment: Record<string, string> = {};
     for (const entry of variables) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.key)) throw new Error(`Invalid variable name: ${entry.key}`);
@@ -194,7 +209,22 @@
             </select>
           </label>
           <label>Installation name <input class="field" bind:value={project} oninput={resetPlan} /></label>
-          <label>Internal HTTP port <input class="field" type="number" min="1" max="65535" bind:value={internalPort} oninput={resetPlan} /></label>
+          <label>Internal HTTP port
+            {#if portOptions.length > 0}
+              <select class="field" value={manualPort ? 'manual' : internalPort} onchange={event => {
+                manualPort = event.currentTarget.value === 'manual';
+                internalPort = manualPort ? '' : event.currentTarget.value;
+                resetPlan();
+              }}>
+                {#if portOptions.length > 1}<option value="" disabled>Select a detected port</option>{/if}
+                {#each portOptions as port (port)}<option value={port}>{port}/tcp</option>{/each}
+                <option value="manual">Other port...</option>
+              </select>
+            {/if}
+            {#if manualPort || portOptions.length === 0}
+              <input class="field" type="number" min="1" max="65535" placeholder="e.g. 8080" bind:value={internalPort} oninput={resetPlan} />
+            {/if}
+          </label>
           <label>App name in Muximux <input class="field" bind:value={appName} disabled={!!reinstallApp} oninput={resetPlan} /></label>
         </div>
         <div class="border border-border rounded-lg p-3 space-y-1">
@@ -203,7 +233,8 @@
             <p>{option.name} · {option.image} · ports: {option.ports.join(', ') || 'none'}</p>
             {#each option.warnings as warning (warning)}<p class="text-warning">⚠ {warning}</p>{/each}
           {/each}
-          {#if !internalPort}<p class="text-text-muted">Enter the internal port serving the HTML web UI. Multiple ports may include an API endpoint that cannot be displayed in Muximux.</p>{/if}
+          {#if portOptions.length > 1}<p class="text-text-muted">Choose the port serving the HTML web UI. Other ports may serve an API or metrics endpoint.</p>
+          {:else if portOptions.length === 0}<p class="text-text-muted">No port was declared by Compose or the Dockerfile. Consult the app documentation and enter its internal HTTP port.</p>{/if}
         </div>
         <div class="space-y-2">
           <div class="flex items-center justify-between"><strong>Environment variables</strong><button class="btn btn-secondary btn-sm" onclick={() => { variables = [...variables, { key: '', value: '' }]; resetPlan(); }}>Add variable</button></div>
