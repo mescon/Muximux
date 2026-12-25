@@ -305,6 +305,23 @@ export async function getGitHubJob(jobId: string): Promise<GitHubJob> {
   return fetchJSON<GitHubJob>(`/github-install/jobs/${encodeURIComponent(jobId)}`);
 }
 
+export type GitHubInstallation = { project: string; app_name: string; service: string; url: string };
+
+export async function getGitHubInstallations(): Promise<GitHubInstallation[]> {
+  return fetchJSON<GitHubInstallation[]>('/github-install/installations');
+}
+
+export async function uninstallGitHub(project: string): Promise<{ project: string; archived: string; volumes_preserved: boolean }> {
+  const response = await fetch(`${API_BASE}/github-install/installations/${encodeURIComponent(project)}`, {
+    method: 'DELETE', headers: { 'X-Requested-With': 'XMLHttpRequest' },
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(payload.error || `Failed to uninstall (${response.status}).`);
+  }
+  return response.json();
+}
+
 // Full replace: fields the payload omits are cleared on the server.
 export async function updateApp(name: string, app: App): Promise<App> {
   return putJSON<App, App>(`/app/${encodeURIComponent(name)}`, app);

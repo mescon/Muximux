@@ -372,7 +372,7 @@ def deploy_worker(job_id, body):
             (staging / f'.mux-port-{port}').touch()
             staging.rename(destination)
         (destination / 'compose.muximux.yaml').write_text(yaml.safe_dump(plan['override']), encoding='utf-8')
-        (destination / '.muximux.json').write_text(json.dumps({'app_name': details['app_name'], 'service': details['service']}) + '\n', encoding='utf-8')
+        (destination / '.muximux.json').write_text(json.dumps({'app_name': details['app_name'], 'service': details['service'], 'compose_file': compose}) + '\n', encoding='utf-8')
         cmd = ['docker', 'compose', '-p', f"muxgit-{details['project']}", '-f', compose, '-f', 'compose.muximux.yaml']
         run(cmd + ['config', '--quiet'], cwd=destination, timeout=45)
         run(cmd + ['up', '-d', '--build'], cwd=destination, timeout=1800)
@@ -405,6 +405,58 @@ def deploy_worker(job_id, body):
             shutil.rmtree(staging)
 
 
+def installations():
+    """List only installations created by this helper."""
+    result = []
+    if not ROOT.is_dir():
+        return result
+    for path in ROOT.iterdir():
+        if not path.is_dir() or path.name.startswith('.') or not (path / '.muximux.json').is_file():
+            continue
+        try:
+            metadata = json.loads((path / '.muximux.json').read_text(encoding='utf-8'))
+            markers = [item for item in path.glob('.mux-port-*') if item.name.removeprefix('.mux-port-').isdigit()]
+            port = int(markers[0].name.removeprefix('.mux-port-')) if len(markers) == 1 else None
+            result.append({'project': path.name, 'app_name': metadata.get('app_name', ''),
+                           'service': metadata.get('service', ''),
+                           'url': f'http://{GATEWAY}:{port}' if port else ''})
+        except (OSError, ValueError, TypeError):
+            continue
+    return sorted(result, key=lambda item: item['project'])
+
+
+def uninstall(project):
+    """Stop a managed project and archive its checkout without deleting volumes."""
+    if not re.fullmatch(r'[a-z][a-z0-9-]{1,48}', project):
+        raise ValueError('Invalid installation name.')
+    destination = ROOT / project
+    if not destination.is_dir() or destination.is_symlink() or not (destination / '.muximux.json').is_file():
+        raise ValueError('Managed installation not found.')
+    metadata = json.loads((destination / '.muximux.json').read_text(encoding='utf-8'))
+    compose = metadata.get('compose_file')
+    if not compose:
+        files = compose_files(destination)
+        if (destination / 'compose.muximux.generated.yaml').is_file():
+            files.append('compose.muximux.generated.yaml')
+        if len(files) != 1:
+            raise ValueError('The Compose file cannot be identified. Remove this project manually.')
+        compose = files[0]
+    if compose not in compose_files(destination) and compose != 'compose.muximux.generated.yaml':
+        raise ValueError('Installation Compose file not found.')
+    if compose == 'compose.muximux.generated.yaml' and not (destination / compose).is_file():
+        raise ValueError('Installation Compose file not found.')
+    if not (destination / 'compose.muximux.yaml').is_file():
+        raise ValueError('Installation override not found.')
+    with LOCK:
+        cmd = ['docker', 'compose', '-p', f'muxgit-{project}', '-f', compose, '-f', 'compose.muximux.yaml']
+        run(cmd + ['down', '--timeout', '15', '--remove-orphans'], cwd=destination, timeout=90)
+        archive_root = ROOT / '.uninstalled'
+        archive_root.mkdir(mode=0o700, exist_ok=True)
+        archive = archive_root / f'{project}-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}'
+        destination.rename(archive)
+    return {'project': project, 'archived': str(archive), 'volumes_preserved': True}
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -421,6 +473,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/health':
             return self.reply(200, {'ok': True})
+        if self.path == '/installations':
+            return self.reply(200, installations())
         match = re.fullmatch(r'/jobs/([0-9a-f]{32})', self.path)
         if match:
             with LOCK:
@@ -451,6 +505,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(400, {'error': str(exc)[:1600]})
         except Exception:
             self.reply(500, {'error': 'Repository inspection failed.'})
+
+    def do_DELETE(self):
+        match = re.fullmatch(r'/installations/([a-z][a-z0-9-]{1,48})', self.path)
+        if not match:
+            return self.reply(404, {'error': 'Installation not found.'})
+        try:
+            self.reply(200, uninstall(match.group(1)))
+        except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            self.reply(400, {'error': str(exc)[:1600]})
+        except Exception:
+            self.reply(500, {'error': 'Failed to uninstall the project.'})
 
 
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

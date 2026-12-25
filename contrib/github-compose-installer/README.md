@@ -65,6 +65,9 @@ fixed in `installer.py`.
    exactly one candidate exists. Otherwise it does not add the endpoint to
    the dashboard. A verified result is added as an admin-only Muximux app.
 
-If the process deploys successfully but creating the dashboard entry fails,
-the UI reports the service URL so an administrator can add it manually.
-The helper does not uninstall or update deployed projects yet.
+If the dashboard entry is removed or creation fails, the installer detects
+the existing project by name and offers to reconnect it without rebuilding.
+It also offers an explicit uninstall before reinstalling: this runs
+`docker compose down`, archives the checkout under `.uninstalled/`, and
+preserves named volumes. Removing a dashboard entry alone does not delete
+Docker resources. The helper does not update deployed projects yet.

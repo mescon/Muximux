@@ -1,6 +1,8 @@
 """Focused offline tests for URL validation and port planning."""
 import importlib.util
+import json
 import socketserver
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -69,6 +71,25 @@ class InstallerTests(unittest.TestCase):
         ]}}}}
         with patch.object(installer, 'web_response', side_effect=lambda _, port: 'html' if str(port) == '5173' else 'json'):
             self.assertEqual(installer.alternate_html_port(plan, 'web', 18000, 3000), 5173)
+
+    def test_uninstall_archives_managed_project_and_preserves_volumes(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(installer, 'ROOT', Path(temp)):
+            project = Path(temp) / 'demo-app'
+            project.mkdir()
+            (project / 'docker-compose.yml').write_text('services:\n  web:\n    image: nginx\n')
+            (project / 'compose.muximux.yaml').write_text('services:\n  web: {}\n')
+            (project / '.muximux.json').write_text(json.dumps({
+                'app_name': 'Demo App', 'service': 'web', 'compose_file': 'docker-compose.yml'}))
+            (project / '.mux-port-18000').touch()
+            self.assertEqual(installer.installations()[0]['project'], 'demo-app')
+            with patch.object(installer, 'run', return_value='') as run:
+                result = installer.uninstall('demo-app')
+            self.assertTrue(result['volumes_preserved'])
+            self.assertFalse(project.exists())
+            self.assertTrue(Path(result['archived']).is_dir())
+            self.assertEqual(installer.installations(), [])
+            self.assertIn('down', run.call_args.args[0])
+            self.assertNotIn('-v', run.call_args.args[0])
 
 
 if __name__ == '__main__':

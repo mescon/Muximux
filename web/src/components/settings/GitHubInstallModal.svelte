@@ -1,7 +1,7 @@
 <script lang="ts">
   import { makeApp, type App } from '$lib/types';
-  import { createApp, deployGitHub, errorText, getGitHubJob, inspectGitHub, preflightGitHub,
-    type GitHubInspection, type GitHubInstallRequest, type GitHubPreflight } from '$lib/api';
+  import { createApp, deployGitHub, errorText, getGitHubInstallations, getGitHubJob, inspectGitHub, preflightGitHub, uninstallGitHub,
+    type GitHubInspection, type GitHubInstallation, type GitHubInstallRequest, type GitHubPreflight } from '$lib/api';
 
   let { apps, onclose, oncreated }: {
     apps: App[];
@@ -23,7 +23,10 @@
   let message = $state('');
   let error = $state('');
   let installedUrl = $state('');
+  let installations = $state<GitHubInstallation[]>([]);
+  let confirmUninstallExisting = $state(false);
   let selectedOption = $derived(inspection?.options.find(option => option.file === file));
+  let existingInstallation = $derived(installations.find(item => item.project === project));
 
   function resetPlan() { preflight = null; confirmed = false; }
 
@@ -58,6 +61,7 @@
       project = result.name.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
       if (project.length < 2) project = `app-${project}`;
       selectFile(result.options[0]?.file ?? '');
+      installations = await getGitHubInstallations();
     } catch (cause) { error = errorText(cause, 'Repository inspection failed.'); }
     finally { busy = false; message = ''; }
   }
@@ -83,6 +87,33 @@
     finally { busy = false; message = ''; }
   }
 
+  async function addCatalogApp(url: string) {
+    await createApp(makeApp({ name: appName.trim(), url, order: apps.length, min_role: 'admin', proxy: true }));
+    await oncreated();
+    onclose();
+  }
+
+  async function reconnect() {
+    if (!existingInstallation || busy) return;
+    busy = true; error = ''; message = 'Reconnecting the installation to Muximux...';
+    try { await addCatalogApp(existingInstallation.url); }
+    catch (cause) { error = errorText(cause, 'Could not reconnect the installation.'); }
+    finally { busy = false; message = ''; }
+  }
+
+  async function uninstallExisting() {
+    if (!existingInstallation || !confirmUninstallExisting || busy) return;
+    busy = true; error = ''; message = 'Stopping and archiving the previous deployment...';
+    try {
+      await uninstallGitHub(existingInstallation.project);
+      installations = await getGitHubInstallations();
+      confirmUninstallExisting = false;
+      resetPlan();
+      message = 'Previous deployment removed. Run the compatibility check to reinstall.';
+    } catch (cause) { error = errorText(cause, 'Uninstall failed.'); message = ''; }
+    finally { busy = false; }
+  }
+
   async function install() {
     if (busy) return;
     busy = true; error = '';
@@ -105,9 +136,7 @@
       if (!url) throw new Error('The build is still running. Check the installer on the host.');
       installedUrl = url;
       message = 'Adding the app to Muximux...';
-      await createApp(makeApp({ name: appName.trim(), url, order: apps.length, min_role: 'admin', proxy: true }));
-      await oncreated();
-      onclose();
+      await addCatalogApp(url);
     } catch (cause) {
       error = errorText(cause, 'Installation failed.');
       if (installedUrl) error += ` The project remains installed at ${installedUrl}; correct the mapping before adding it to Muximux.`;
@@ -160,8 +189,18 @@
             <div class="flex gap-2"><input class="field" aria-label={`Variable ${index + 1} name`} placeholder="NAME" bind:value={variable.key} oninput={resetPlan} /><input class="field" aria-label={`Variable ${index + 1} value`} placeholder="Value" bind:value={variable.value} oninput={resetPlan} /><button class="btn btn-secondary" aria-label={`Remove variable ${index + 1}`} onclick={() => { variables = variables.filter((_, i) => i !== index); resetPlan(); }}>×</button></div>
           {/each}
         </div>
-        <button class="btn btn-secondary" disabled={busy} onclick={verify}>Check compatibility</button>
-        {#if preflight}
+        {#if existingInstallation}
+          <div class="border border-border rounded-lg p-3 space-y-2" role="status">
+            <strong>An installation with this name already exists</strong>
+            <p>{existingInstallation.app_name || existingInstallation.project} · {existingInstallation.url}</p>
+            <p class="text-text-muted">The dashboard entry may have been removed while its Compose project kept running.</p>
+            <div class="flex gap-2 flex-wrap"><button class="btn btn-secondary" disabled={busy} onclick={reconnect}>Reconnect to dashboard</button><button class="btn btn-secondary" disabled={busy} onclick={() => confirmUninstallExisting = true}>Uninstall before reinstalling</button></div>
+            {#if confirmUninstallExisting}<div class="space-y-2"><p>Containers will stop. The checkout is archived and named volumes are preserved.</p><button class="btn btn-secondary" onclick={() => confirmUninstallExisting = false}>Cancel</button><button class="btn btn-primary" disabled={busy} onclick={uninstallExisting}>Confirm uninstall</button></div>{/if}
+          </div>
+        {:else}
+          <button class="btn btn-secondary" disabled={busy} onclick={verify}>Check compatibility</button>
+        {/if}
+        {#if preflight && !existingInstallation}
           <div class="border border-border rounded-lg p-3 space-y-1" role="status">
             <strong>Plan</strong>
             <p>Reserved Muximux port: {preflight.gateway_port}</p>
